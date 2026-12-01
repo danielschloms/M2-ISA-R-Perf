@@ -52,7 +52,7 @@ in namespace perf, e.g. of the model headers). An expression without $reg,
 $csr, $batch, $nbatches and cpu is static: it is evaluated at translation time
 and becomes a constant in translated code.
 
-External models are plain C++ classes (see processor-models/machv/models). A
+External models are plain C++ classes (see processor-models/models). A
 model `link` "models/<ns>/<Class>.hpp" refers to class perf::<ns>::<Class>,
 constructed without arguments. All methods receive the model's trace values as
 a struct (fields named after the trace values, unmapped ones are 0):

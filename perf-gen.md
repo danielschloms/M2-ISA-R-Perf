@@ -13,7 +13,7 @@ Processor Descriptions* (IEEE TCAD 43(11), 2024), which this document calls
 "the paper". Its equation numbers are used throughout.
 
 The original design rationale for batched sections is in
-[perf-batched-sections.md](perf-batched-sections.md). This document is the
+[perf-batched-sections.md](../../doc/perf-batched-sections.md). This document is the
 reference for what was built.
 
 Contents:
@@ -296,7 +296,7 @@ macro arguments are stringized, e.g. `#define STR(...) STR_(__VA_ARGS__)`.
 ### 4.1 Linking
 
 A model's `link` is a header path relative to the model include directory
-(Mach-V: the directory of the description, `processor-models/machv`). By
+(Mach-V: the directory of the description, `processor-models`). By
 convention, `link: "models/<ns>/<Class>.hpp"` refers to the class
 `perf::<ns>::<Class>`, which is default constructed. The generated header
 includes all model headers and holds one instance of each model in
@@ -558,7 +558,7 @@ without the model.
 
 ## 8. Processor models and validation
 
-### 8.1 Mach-V descriptions (`processor-models/machv/`)
+### 8.1 Mach-V descriptions (`processor-models/`)
 
 | Description | Contents |
 |---|---|
@@ -651,4 +651,3 @@ needed.
   buffers express.
 - **Other models.** Only CV32E40P and CV32E40X + Vicuna2 are ported. CVA6
   needs its cache and branch prediction models ported.
-- **Version control.** `processor-models/` is currently gitignored.
