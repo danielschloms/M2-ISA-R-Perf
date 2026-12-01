@@ -169,6 +169,21 @@ class CorePerfDSLVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by CorePerfDSLParser#constraint_def.
+    def visitConstraint_def(self, ctx:CorePerfDSLParser.Constraint_defContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by CorePerfDSLParser#constraint.
+    def visitConstraint(self, ctx:CorePerfDSLParser.ConstraintContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by CorePerfDSLParser#constraint_term.
+    def visitConstraint_term(self, ctx:CorePerfDSLParser.Constraint_termContext):
+        return self.visitChildren(ctx)
+
+
     # Visit a parse tree produced by CorePerfDSLParser#microaction_def.
     def visitMicroaction_def(self, ctx:CorePerfDSLParser.Microaction_defContext):
         return self.visitChildren(ctx)

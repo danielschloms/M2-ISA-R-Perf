@@ -14,7 +14,7 @@
 # limitations under the License.
 #
 
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from meta_models.common.FrozenBase import FrozenBase
 
@@ -148,7 +148,18 @@ class SchedulingFunction(FrozenBase):
         self.rootNode:Optional[Node] = None
         self.endNode:Optional[Node] = None
 
+        # Batched sections (BatchRegion), by pipeline name
+        self.batchRegions:Dict[str, BatchRegion] = {}
+
         super().__init__()
+
+    def getBatchRegion(self, pipelineName_:str, countTraceValue_:str) -> 'BatchRegion':
+        if pipelineName_ not in self.batchRegions:
+            self.batchRegions[pipelineName_] = BatchRegion(pipelineName_, countTraceValue_)
+        return self.batchRegions[pipelineName_]
+
+    def getAllBatchRegions(self) -> List['BatchRegion']:
+        return list(self.batchRegions.values())
 
     def createNode(self, name_:str) -> 'Node':
         node = Node(name_, self.parent, self)
@@ -169,6 +180,21 @@ class SchedulingFunction(FrozenBase):
 
     def getAllNodes(self) -> List['Node']:
         return self.nodes
+
+class BatchRegion(FrozenBase):
+    """Nodes of a batched section (batched pipeline), which are evaluated once per batch.
+
+    Batch b > 0 starts where batch b - 1 completed the first stage of the
+    section: the inputs of entry nodes (Node.batchEntry) from outside the
+    region are replaced by firstStageNode of the previous batch.
+    """
+
+    def __init__(self, pipelineName_:str, countTraceValue_:str):
+        self.pipelineName = pipelineName_
+        self.countTraceValue = countTraceValue_ # Name of the trace value with the number of batches
+        self.firstStageNode:Optional['Node'] = None
+
+        super().__init__()
 
 class TimingVariable(FrozenBase):
 
@@ -230,9 +256,11 @@ class Node(FrozenBase):
 
     def __init__(self, name_:str, parentVariant_:Optional[Variant], parent_:Optional[SchedulingFunction]):
         self.name = name_
-        self.delay:int = 0
+        self.delay:int = 0 # Negative: subtracted, saturating at 0
         self.parentVariant = parentVariant_
         self.parentSchedulingFunction = parent_
+        self.batchRegion:Optional[BatchRegion] = None
+        self.batchEntry = False # Entry node of its batch region (see BatchRegion)
         
         # Referenced instances
         self.inNodes:List[Optional[Node]] = []
@@ -393,6 +421,9 @@ class StaticEdge(Edge):
 
     def __init__(self, depth_:int=1):
         self.depth = depth_
+        # Inside a batch region: only applies to the first batch (back-pressure
+        # of a stage that wraps a sub-pipeline)
+        self.firstBatchOnly = False
 
         # Referenced instances
         self.timingVariable:Optional[TimingVariable] = None

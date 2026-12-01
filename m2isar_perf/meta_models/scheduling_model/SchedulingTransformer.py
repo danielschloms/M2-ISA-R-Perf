@@ -15,7 +15,7 @@
 #
 
 from .SchedulingModel import SchedulingModel
-from meta_models.structural_model.StructuralModel import StructuralModel
+from meta_models.structural_model.StructuralModel import StructuralModel, Constraint
 
 class SchedulingTransformer:
 
@@ -66,7 +66,54 @@ class SchedulingTransformer:
             stageNode = schedFunc.createNode("Enter") # Create root node
             schedFunc.setRootNode(stageNode)
 
+            self.stageNodes = {} # Stage name -> node of the stage (completion)
             self.__createStageNodes(schedFunc, instr_i, pipeline.getFirstStages(), stageNode)
+            self.__applyConstraints(schedFunc, instr_i, structVariant_.constraints)
+
+    def __applyConstraints(self, schedFunc_, instr_, constraints_):
+        """Adds the constraints (target >= term + offset) that apply to the instruction."""
+        for con_i in constraints_:
+            if not con_i.appliesTo(instr_):
+                continue
+            target = self.stageNodes.get(con_i.target.name)
+            if target is None:
+                continue
+            if con_i.kind == Constraint.STAGE:
+                source = self.stageNodes.get(con_i.ref.name)
+                if source is None:
+                    continue
+                if con_i.offset == 0:
+                    source.connectNode(target)
+                    continue
+                node = schedFunc_.createNode(f"C_{con_i.target.name}_{con_i.ref.name}")
+                source.connectNode(node)
+            elif con_i.kind == Constraint.PREV:
+                if con_i.offset == 0:
+                    target.createStaticInEdge(con_i.ref.name, 1)
+                    continue
+                node = schedFunc_.createNode(f"C_{con_i.target.name}_prev_{con_i.ref.name}")
+                node.createStaticInEdge(con_i.ref.name, 1)
+            else:
+                node = schedFunc_.createNode(f"C_{con_i.target.name}_{con_i.ref.name}")
+                node.createDynamicInEdge(con_i.ref.name, con_i.ref.connectorModel.name)
+            node.setDelay(con_i.offset)
+            node.batchRegion = target.batchRegion
+            node.connectNode(target)
+
+    def __backPressure(self, schedFunc_, prevNode_, stage_, depth_):
+        """prevNode_ waits for stage_ (of the previous instruction) to be released."""
+        node = prevNode_
+        if stage_.earlyRelease > 0:
+            # The stage releases its predecessor earlyRelease cycles before it completes
+            node = schedFunc_.createNode(f"{stage_.name}_release")
+            node.setDelay(-stage_.earlyRelease)
+            node.batchRegion = prevNode_.batchRegion
+            node.connectNode(prevNode_)
+        edge = node.createStaticInEdge(stage_.name, depth_)
+        # Inside a batched section, a stage that wraps a sub-pipeline only
+        # holds back the first batch: later batches pipeline through its sub-stages
+        if prevNode_.batchRegion is not None and stage_.hasSubPipelines():
+            edge.firstBatchOnly = True
                     
                 
     def __createStageNodes(self, schedFunc_, instr_, initStages_, root_):
@@ -86,9 +133,21 @@ class SchedulingTransformer:
             
             if curStage.name not in resolvedStages:
 
+                # Batched section of this stage, if any
+                batchPipe = curStage.getBatchedPipeline()
+                region = None
+                isBatchEntry = False
+                if batchPipe is not None:
+                    region = schedFunc_.getBatchRegion(batchPipe.name, batchPipe.batchCount.name)
+                    isBatchEntry = curStage in batchPipe.getFirstStages()
+
                 # Create node for this stage
                 curStageNode = schedFunc_.createNode(curStage.name)
+                curStageNode.batchRegion = region
                 curStageNode.createStaticOutEdge(curStage.name)
+                self.stageNodes[curStage.name] = curStageNode
+                if isBatchEntry:
+                    region.firstStageNode = curStageNode
 
                 # If stage can hold multiple instructions (capacity > 1), set in-order guards
                 # (Ref. "Flexible Generation" paper, eq.: 22)
@@ -96,7 +155,7 @@ class SchedulingTransformer:
                     curStageNode.createStaticInEdge(curStage.name, 1)
                     
                 # Put back-pressure from this stage on previous node
-                prevNode.createStaticInEdge(curStage.name, curStage.capacity)
+                self.__backPressure(schedFunc_, prevNode, curStage, curStage.capacity)
 
                 # If this stage is blocked, put back-pressure of blocking stage on previous node
                 for blockStage_i in curStage.getBlockingStages():
@@ -115,6 +174,8 @@ class SchedulingTransformer:
                         if microAction_i.hasResources():
                             for res_i in microAction_i.getResources():
                                 resNode = schedFunc_.createNode(res_i.name)
+                                resNode.batchRegion = region
+                                resNode.batchEntry = isBatchEntry
                                 if res_i.hasDynamicDelay():
                                     resNode.linkResourceModel(res_i.getResourceModelName())
                                 else:
@@ -122,6 +183,8 @@ class SchedulingTransformer:
                                 resNodes.append(resNode)
                         else:  # Zero node, if microaction does not specify a resource
                             resNode = schedFunc_.createNode(microAction_i.name)
+                            resNode.batchRegion = region
+                            resNode.batchEntry = isBatchEntry
                             resNodes.append(resNode)
 
                         # Connect resource nodes
@@ -152,6 +215,10 @@ class SchedulingTransformer:
                             endNode_i.connectNode(curStageNode)
                         else:
                             curStageNode.mergeNode(endNode_i)
+                            # The merged sub-stage completes with this stage
+                            for name_i, node_i in self.stageNodes.items():
+                                if node_i is endNode_i:
+                                    self.stageNodes[name_i] = curStageNode
 
                     pathStartNodes.extend(subPipeStartNodes)
                                             

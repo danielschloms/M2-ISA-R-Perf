@@ -1,0 +1,654 @@
+# Performance model generation for Mach-V: M2-ISA-R-Perf and CorePerfDSL changes
+
+This document describes how the fork of M2-ISA-R-Perf in
+`thirdparty/M2-ISA-R-Perf` differs from upstream (v2.0):
+- additions to the CorePerfDSL language;
+- changes to the structural and scheduling meta-models;
+- the new code generator backend `machv_jit`;
+- its integration into the Mach-V simulator.
+
+It assumes familiarity with the approach of Foik et al., *Flexible
+Generation of Fast and Accurate Software Performance Simulators From Compact
+Processor Descriptions* (IEEE TCAD 43(11), 2024), which this document calls
+"the paper". Its equation numbers are used throughout.
+
+The original design rationale for batched sections is in
+[perf-batched-sections.md](perf-batched-sections.md). This document is the
+reference for what was built.
+
+Contents:
+
+1. [Overview](#1-overview)
+2. [Language additions](#2-language-additions)
+3. [Trace value expressions](#3-trace-value-expressions)
+4. [External models](#4-external-models)
+5. [Meta-model and transformation changes](#5-meta-model-and-transformation-changes)
+6. [The `machv_jit` backend](#6-the-machv_jit-backend)
+7. [Integration into Mach-V](#7-integration-into-mach-v)
+8. [Processor models and validation](#8-processor-models-and-validation)
+9. [Removed parts of upstream](#9-removed-parts-of-upstream)
+10. [Limitations and open points](#10-limitations-and-open-points)
+
+---
+
+## 1. Overview
+
+Upstream M2-ISA-R-Perf targets the performance estimator plugin of ETISS. The
+ETISS instruction set simulator writes an instruction trace; for every traced
+instruction, the estimator calls a precompiled scheduling function that
+updates the timing variables (Fig. 12 of the paper). Trace values (register
+indices, operand values, CSRs) arrive through generated monitor/channel code.
+
+The fork targets Mach-V instead, which executes RISC-V code in two ways:
+- an interpreter;
+- dynamic binary translation (DBT) with libgccjit, which interprets a block
+  first and compiles it once it is hot.
+
+The generated performance model plugs directly into both:
+
+```
+ .corePerfDsl ──cpp──▶ frontend ──▶ structural model ──SchedulingTransformer──▶ scheduling model
+                                                                                    │
+                                          backends/machv_jit/MachvJitGenerator.py ◀─┘
+                                                                                    │
+                                           perf_model.hpp / perf_model.cpp ◀────────┘
+                                                    │
+               ┌────────────────────────────────────┴───────────────────────────────┐
+     interpreter: sched_<F>() is called per        DBT: emit_<F>() emits the same max-plus
+     executed instruction (plain C++)              graph as libgccjit code into the block of
+                                                   each translated instruction
+```
+
+There is no instruction trace and no channel. The model is evaluated where
+Mach-V executes the instruction, and reads the trace values directly from the
+instruction word and the architectural state.
+
+Summary of the changes:
+
+| Area | Change |
+|---|---|
+| Language | Batched pipelines, `early-release` stages, a `Constraint` section (§2) |
+| Trace values | C++ expressions with `$pc`, `$insn`, `$bitfield{}`, `$reg{}`, `$csr{}`, `$batch`, `$nbatches` (§3) |
+| External models | Plain header-only C++ classes, trace values as arguments, optional inline/fold hooks, start-time dependent resources (§4) |
+| Meta-models | Constraints, early release, batch regions, signed node delays, first-batch-only edges (§5) |
+| Semantics | Topological evaluation order, one getter call per function (per batch), deferred writes (§6.2) |
+| Backend | `machv_jit` with interpreter and libgccjit code paths (§6) |
+| Removed | ETISS backends, viewers, printers, monitor extractor (§9) |
+
+---
+
+## 2. Language additions
+
+All additions are backwards compatible: existing descriptions parse
+unchanged. The grammar is `frontends/corePerfDsl/CorePerfDSL.g4`. The parser
+in `parser_gen/` is generated with ANTLR 4.9.3:
+
+```sh
+cd thirdparty/M2-ISA-R-Perf/m2isar_perf/frontends/corePerfDsl
+../../../venv/bin/antlr4 -v 4.9.3 -o parser_gen -no-listener -visitor -Dlanguage=Python3 CorePerfDSL.g4
+```
+
+### 2.1 Batched pipelines
+
+**Problem.** A vector instruction passes some pipeline sections several
+times, e.g. once per register of an LMUL register group. The number of passes
+is only known at run time, and the passes are pipelined behind each other.
+Upstream could only describe one pass per instruction; the Vicuna2 model
+therefore relied on a post-processing script (`compact-schedule.py`). The
+script rewrote the generated C++ with regular expressions to insert a loop.
+
+**Syntax.** A new pipeline attribute names the trace value with the number
+of batches:
+
+```antlr
+pipeline : name=ID ('[' attributes+=pipeline_attr (',' attributes+=pipeline_attr)* ']')?
+           '(' (sequentialComponentList=pipeline_sequential | parallelComponentList=pipeline_parallel) ')';
+
+pipeline_attr : 'blocks' ':' (...)
+              | 'batched' ':' batchCount=traceValue_ref ;
+```
+
+A pipeline can now have several attributes; upstream allowed only one.
+
+```
+TraceValue {nBatches}
+
+Pipeline V1 [batched: nBatches] (V1_Unpack_stg -> V1_Subpipe -> V1_Pack_stg)
+Pipeline V2 [batched: nBatches] (V2_Unpack_stg -> V2_Subpipe -> V2_Pack_stg)
+Pipeline Vector_Parallel_Unit_pipeline (V1 | V2)
+
+TraceValueMapping {
+  V_ALU_vv          : { nBatches = "Vicuna2::lmul($csr{0xC21})" },
+  V_ALU_Widening_vv : { nBatches = "2 * Vicuna2::lmul($csr{0xC21})" }
+}
+```
+
+The batched pipeline is called a *section*. The frontend checks these
+restrictions:
+- the pipeline is sequential (it may contain parallel sub-pipelines);
+- batched pipelines are not nested;
+- the first stage of a section does not contain sub-pipelines.
+
+**Batch count.** The count trace value is mapped per instruction or group
+like any trace value. An unmapped count, and a count of 0, mean one batch.
+The count expression must not use `$batch` or `$nbatches`.
+
+**Semantics.** Let *P* have the stages *s₁ … sₘ* and instruction *i* have
+*n* batches *b = 0 … n − 1*. Every node of *P* (resources, microaction nodes,
+stage nodes) exists once per batch, nodes outside *P* exist once.
+
+| Rule | Constraint |
+|---|---|
+| B1 Entry of batch 0 | As without batches: the resources of *s₁* follow the stage before *P* (paper eq. 8/17). |
+| B2 Entry of batch *b > 0* | The entry nodes of *s₁* start where batch *b − 1* completed *s₁*: `t_r^{i,b} ≥ t_{s₁}^{i,b−1} + d_r^{i,b}`. |
+| B3 Batches act like instructions inside *P* | Cross-instruction constraints on a stage of *P* (eq. 10, 14–16, 20, 22) refer to batch *b − 1* of the same instruction, and for *b = 0* to the last batch of the previous instruction. The timing variables of *P* are written at the end of each batch. |
+| B3′ Wrapper stages | Back-pressure from a stage that contains a sub-pipeline (e.g. `V1_Subpipe`, which wraps the LSU pipeline) applies only to batch 0. Later batches pipeline through its sub-stages; their back-pressure comes from the first sub-stage (eq. 15). |
+| B4 Exit | Stages after *P* and the end of the instruction follow the last batch. |
+| B5 Models | In-connectors are read, out-connectors written and resource delays evaluated once per batch, in batch order, with the trace values of that batch (§3). |
+| B6 Back-pressure into *P* | The stage before *P* sees the timing variable of *s₁*, i.e. the last batch of the previous instruction. |
+
+The scheduling functions stay independent of the instruction order. The only
+addition is a loop with a trip count that is known when the instruction
+executes.
+
+### 2.2 Early release
+
+```antlr
+stage_attr : 'capacity' ':' capacity=INT
+           | 'output-buffer'
+           | 'early-release' ':' release=INT ;
+```
+
+`Stage S [early-release: k] (...)` releases its predecessor *k* cycles before
+it completes. The back-pressure constraint (eq. 10/14) becomes
+`t_{s−}^i ≥ t_S^{j} − k`, saturating at 0. Example: the Vicuna2 dispatcher
+frees the slot of its 4-entry queue 2 cycles before the instruction is ready
+to unpack:
+
+```
+Stage { V_DISP_stg [early-release: 2] (uA_V_DISP_Dispatch, ...) }
+```
+
+### 2.3 Constraints
+
+Additional constraints on the completion time of a stage, with an optional
+offset:
+
+```antlr
+constraint_def  : 'Constraint' (constraint | '{' constraint (',' constraint)* '}');
+constraint      : target=stage_ref '>=' term=constraint_term
+                  ('when' conditions+=stage_ref (',' conditions+=stage_ref)*)? ;
+constraint_term : (isPrev='prev' '(' prevStage=stage_ref ')' | ref=ID) (sign=('+'|'-') offset=INT)? ;
+```
+
+| Form | Meaning |
+|---|---|
+| `S >= prev(T) + n` | Stage *S* completes at least *n* cycles after the previous instruction (batch, inside a section) completed stage *T*. |
+| `S >= T + n` | ... after stage *T* of the same instruction. *T* must not depend on *S*, otherwise the generator reports a cycle. |
+| `S >= C + n` | ... after connector *C*, read from the connector model that drives it. |
+
+Rules:
+- **Offsets** can be negative; negative results saturate at 0.
+- **Applicability:** a constraint applies to an instruction only if the
+  instruction uses every stage the constraint names: *S*, *T* and the `when`
+  stages. A stage counts as used if one of its microactions (or one of its
+  sub-stages' microactions) is mapped to the instruction.
+- **Variants:** a constraint belongs to a variant if its stages are part of
+  the variant's pipeline. A connector term requires a connector model of the
+  variant.
+
+Example, the Vicuna2 dispatcher and the X-interface offload:
+
+```
+Constraint {
+  V_DISP_stg >= prev(V_DISP_stg) + 1,      // in-order dispatch, one per cycle
+  V_DISP_stg >= prev(V1_Pack_stg) + 2,     // only for V1 instructions (uses V1_Pack_stg)
+  V_DISP_stg >= prev(V2_Unpack_stg) + 3,   // only for V2 instructions
+  V_ID_stg >= ID_stg when V_IQ_stg,        // offloaded as it leaves scalar ID
+  V_ID_stg >= WbFreeSignal - 1 when V_IQ_stg
+}
+```
+
+The applicability rule selects the right dispatch constraint per pipeline
+without listing instructions. `when V_IQ_stg` excludes `vset*`, which uses
+`V_ID_stg` but not the vector queue.
+
+### 2.4 Start-time dependent resources (no grammar change)
+
+A resource with a dynamic delay is linked to a resource model. Its model
+class can now implement `schedule(t, ready)` instead of `getDelay(t)`
+(§4.2). The resource then completes at a time that depends on when it starts,
+e.g. a write port shared by two pipelines that can be busy in a given cycle:
+
+```
+Resource { V2_Pack (vregWritePort), V1_Pack_Write (vregWritePort) }
+ResourceModel vregWritePort ( link: "models/Vicuna2/VectorWritePort.hpp" trace: {vdSkip} )
+```
+
+### 2.5 What the additions replace
+
+All rewrites of `compact-schedule.py` now have a direct expression in the
+description:
+
+| `compact-schedule.py` rewrite | Expressed as |
+|---|---|
+| Loop over the `V1`/`V2` section, `BATCH_COUNT` per group | `[batched: nBatches]` + mapping of `nBatches` |
+| Batch-indexed register getters, widening `batch / 2`, indexed `getIndexVs2` | Trace values with `$batch` (§3) |
+| Narrowing: write `vd[batch / 2]` on odd batches | `vd = "... + $batch / 2"`, `vdSkip = "$batch % 2 == 0"` |
+| Per-batch delays `getDelay(batch, n)` | Trace values `batch = "$batch"`, `nb = "$nbatches"` |
+| First batch after dispatch, batch *b* after unpack of *b − 1* | B1/B2 |
+| Subpipe back-pressure only for batch 0 | B3′ |
+| Operand ready + unpack delay | Existing syntax: `({Vs1, Vs2} -> V2_Unpack_Fixed)` |
+| Queue slot freed 2 cycles before dispatch | `early-release: 2` |
+| `V_ID` after scalar ID, `WbFree − 1`; dispatch `+1`, `+2`, `+3` | `Constraint` |
+| Shared register write port (`claimWritePort`) | Resource model with `schedule()` |
+| Extra WAW delay of V2 results | Model logic (separate connector `VdV2`) |
+
+---
+
+## 3. Trace value expressions
+
+In ETISS, trace values are captured by monitors with placeholders such as
+`$bitfield{rs1}`, `$reg{...}` and `$pc`. In the fork, the description of a
+`TraceValueMapping` is a C++ expression, evaluated by the generated code
+**before the instruction executes**:
+
+| Placeholder | Value |
+|---|---|
+| `$pc` | Address of the instruction |
+| `$insn` | Raw instruction word |
+| `$bitfield{f}` | Decoder field *f*, i.e. Mach-V's `extract_f(insn)`, with riscv-opcodes field names (`rs1`, `vd`, `bimm12hilo`, `jimm20`, `imm12`, `csr`, `simm5`, ...) |
+| `$reg{e}` | Integer register *e* |
+| `$csr{e}` | CSR *e* |
+| `$batch` | Index of the current batch (0 outside a section) |
+| `$nbatches` | Number of batches of the instruction (1 without a section) |
+
+Anything else is plain C++. The helper `sext(value, bits)` is available, as are
+functions in namespace `perf`, e.g. those of the model headers
+(`Vicuna2::lmul(...)`), and the architectural state `cpu`. Examples:
+
+```
+brTarget  = "$pc + sext($bitfield{bimm12hilo}, 13)"
+rs2_data  = "$reg{$bitfield{rs2}}"
+vs1       = "$bitfield{vs1} + $batch / 2"
+lsUnaligned = "Vicuna2::ls_unaligned_strided(cpu, $bitfield{rs1}, 2, $reg{$bitfield{rs2}}, 1)"
+```
+
+Unmapped trace values are 0. If an instruction gets several mappings for the
+same trace value (e.g. from `[ALL]` and from groups), the last one wins.
+
+**Static and dynamic values.** An expression without `$reg`, `$csr`, `$batch`,
+`$nbatches` and `cpu` is *static*: it only depends on the instruction word and
+its address. Static values are computed at translation time and become
+constants in translated code. Dynamic values are evaluated at run time:
+- `$reg{$bitfield{f}}` and `$csr{<number>}` as direct register/CSR loads;
+- other expressions through a generated, exported function
+  `machv_perf_tv_<n>(cpu, insn, pc)`.
+
+Descriptions that use `#include` or `#define` are run through `cpp -E -P -x c`.
+`cpp` does not expand macros inside string literals, so expressions built from
+macro arguments are stringized, e.g. `#define STR(...) STR_(__VA_ARGS__)`.
+
+---
+
+## 4. External models
+
+### 4.1 Linking
+
+A model's `link` is a header path relative to the model include directory
+(Mach-V: the directory of the description, `processor-models/machv`). By
+convention, `link: "models/<ns>/<Class>.hpp"` refers to the class
+`perf::<ns>::<Class>`, which is default constructed. The generated header
+includes all model headers and holds one instance of each model in
+`perf::State`.
+
+### 4.2 Interface
+
+Models are header-only classes without a base class. In particular they have
+no `PerformanceModel*` parent, trace channel pointers or `getInstrIndex()`. Every
+method receives the model's trace values (its `trace:` list) as a struct with
+one `uint64_t` field per trace value; its type is a template parameter:
+
+```cpp
+namespace perf::common {
+class StandardRegisterModel {
+public:
+  // Trace values: rs1, rs2, rd
+  template <typename T> auto getXa(T const &t) -> uint64_t;              // in-connector  Xa
+  template <typename T> auto setXd(T const &t, uint64_t time) -> void;   // out-connector Xd
+};
+}
+```
+
+| Model kind | Methods |
+|---|---|
+| Connector model | `get<Con>(t) -> uint64_t` for each `connectorOut`, `set<Con>(t, time)` for each `connectorIn` |
+| Resource model | `getDelay(t) -> uint64_t`, **or** `schedule(t, ready) -> uint64_t` (completion time; start time dependent resources) |
+
+Optional members let translated code avoid calls. They are used when all
+trace values of the model are static for the instruction:
+
+| Member | Effect |
+|---|---|
+| `<Con>_addr(t) -> uint64_t *` | `get<Con>` / `set<Con>` become a load/store at that (constant) address. Used by the register model, so register dependencies cost one load. |
+| `static constexpr bool pure_delay = true` | `getDelay(t)` is evaluated at translation time and becomes a constant. |
+
+The generator detects these with `requires` expressions, so models only
+implement what they need.
+
+### 4.3 Differences to the SoftwareEvalLib models
+
+- Configuration is compile time (`VLEN` of the Mach-V build) instead of
+  `getenv("VLEN")`.
+- Behaviour that depended on calling order is gone. Example: upstream
+  `StaticBranchPredictModel::getPc()` reset its branch flag, and was called
+  twice per instruction. The port is side-effect free and resets the flag in
+  `setPc_p()`.
+- Batch logic moved into the description (§2.1). The Vicuna2 models read
+  batch-specific register indices from their trace values instead of taking
+  batch arguments.
+
+---
+
+## 5. Meta-model and transformation changes
+
+### 5.1 Structural model (`meta_models/structural_model`)
+
+| Class | Addition |
+|---|---|
+| `Pipeline` | `batchCount` (TraceValue or `None`), `isBatched()`, `getBatchedPipeline()` (itself or nearest batched ancestor) |
+| `Stage` | `earlyRelease`, `getBatchedPipeline()`, `hasSubPipelines()` |
+| `Constraint` (new) | `target`, `kind` (`STAGE`, `PREV`, `CONNECTOR`), `ref`, `offset`, `conditions`, `getStages()`, `appliesTo(instr)` |
+| `Variant` | `constraints` |
+
+The frontend (`Extractor`, `Dictionary`, `Builder`) extracts the new
+attributes and constraints. It resolves a constraint's `ref` as a stage
+first, then as a connector. It assigns constraints to the variants whose
+pipeline contains their stages, and checks the restrictions of §2.1 and that
+connector terms have a model.
+
+### 5.2 Scheduling model (`meta_models/scheduling_model`)
+
+| Class | Addition |
+|---|---|
+| `BatchRegion` (new) | Nodes of a section within a scheduling function: `pipelineName`, `countTraceValue`, `firstStageNode` |
+| `SchedulingFunction` | `getBatchRegion()`, `getAllBatchRegions()` |
+| `Node` | `batchRegion`, `batchEntry`; `delay` may be negative (saturating subtraction) |
+| `StaticEdge` | `firstBatchOnly` |
+
+### 5.3 SchedulingTransformer
+
+`__createStageNodes()` is extended as follows:
+- **Region membership.** Nodes created for a stage of a batched pipeline
+  (stage, resource and microaction nodes, also of sub-stages) belong to the
+  section's `BatchRegion`. The resource/microaction nodes of the first stage
+  are marked as batch entry nodes.
+- **Back-pressure** is created by `__backPressure()`:
+  - With `early-release`, the edge to the stage's timing variable goes
+    through an extra node with delay `−k`.
+  - Inside a section, the edge from a stage with sub-pipelines is marked
+    `firstBatchOnly` (B3′).
+- **Constraints.** After the stage nodes of an instruction exist,
+  `__applyConstraints()` adds each applicable constraint as an extra input of
+  the target stage node:
+  - a node edge (same-instruction stage);
+  - a static in-edge (`prev`);
+  - a dynamic in-edge (connector).
+
+  Non-zero offsets go through an extra node with the offset as signed delay.
+- **Stage nodes** are tracked by name, also when the completion node of a
+  sub-pipeline is merged into its parent stage, so constraints can refer to
+  any stage.
+
+Everything else, the structural-to-scheduling transformation of the paper,
+is unchanged.
+
+---
+
+## 6. The `machv_jit` backend
+
+`backends/machv_jit/MachvJitGenerator.py`, invoked by `run.py`:
+
+```sh
+venv/bin/python m2isar_perf/run.py <description.corePerfDsl> -o <out> [--variant <name>] [--instr_dict <instr_dict.json>]
+```
+
+`--instr_dict` (riscv-opcodes `instr_dict.json` of the Mach-V decoder) is used
+to warn about instruction names the decoder does not know. Instruction names
+in descriptions follow riscv-opcodes, e.g. `vlseg2e8_v` instead of ETISS's
+`vlsege8_v`.
+
+### 6.1 Generated files
+
+For one variant, `perf_model.hpp` contains:
+- `perf::State`:
+  - timing variables (`uint64_t`, or `TimingBuffer<N>` for stages with
+    capacity *N*);
+  - model instances;
+  - `cycles()`;
+  - the CSV trace header and `trace_row()`.
+- One trace struct per model.
+- Per scheduling function:
+  - `sched_<F>(cpu, insn, pc)`: interpreter path, plain C++;
+  - `emit_<F>(emitter, cpu, insn, pc)`: DBT path, emits libgccjit code.
+- `function_index(InsnId)` (`consteval`): maps the decoder's instruction ids
+  to functions; unmapped instructions get the default (`[?]`) function.
+- `perf::on<InsnId>(cpu, jit, insn)`: the hook Mach-V's decoder calls before
+  executing an instruction.
+
+`perf_model.cpp` holds the `State` instance and the `extern "C"` functions
+that translated code calls by name:
+- model wrappers `machv_perf_<model>_<method>`;
+- dynamic trace values `machv_perf_tv_<n>`;
+- `machv_perf_sched_<F>` for functions with a batched section.
+
+Instructions with identical scheduling functions (same graph and trace
+expressions) share one function. For Vicuna2, 484 instructions use 86
+functions.
+
+### 6.2 Evaluation semantics
+
+The ETISS backend visits nodes breadth first, and reads and writes timing
+variables and connectors in that order. `machv_jit` defines the order
+explicitly:
+
+1. **Topological order.** Nodes are evaluated in a topological order of the
+   scheduling graph, with the nodes of a section kept contiguous: the section
+   is contracted to one node, then ordered internally.
+2. **One getter call.** Each connector getter is called once per scheduling
+   function, or once per batch inside a section, and its value is reused.
+3. **Deferred writes.** Writes to timing variables and connector setters
+   happen at the end of the function, or of the batch inside a section. Every
+   read therefore sees the state the previous instruction (batch) left,
+   independent of the node order.
+4. **Signed delays.** A node with a negative delay computes
+   `max(inputs) − k`, saturating at 0.
+
+On all reference programs, these rules give exactly the results of the ETISS
+backend (§8.3).
+
+### 6.3 Interpreter code
+
+Shortened output for `vadd.vv` (Vicuna2), with casts and most nodes left out:
+
+```cpp
+inline void sched_V_ALU_vv_65(CPU &cpu, Instruction insn, reg_t pc) {
+  uint64_t batch = 0;
+  uint64_t const nbatches = std::max<uint64_t>(1, Vicuna2::lmul(cpu.csrs[0xC21]));
+  uint64_t tv_vs1 = extract_vs1(insn) + batch;           // batch dependent
+  uint64_t const tv_vtype = cpu.csrs[0xC21];
+  ...
+  uint64_t const n24_V_DISP_stg = std::max<uint64_t>({n20_Dispatcher, ..., state.V_DISP_stg + 1, ...});
+  uint64_t n25_V2_Unpack_Fixed = 0;  ...                  // section nodes, live across batches
+  for (uint64_t b = 0; b < nbatches; ++b) {
+    batch = b;  tv_vs1 = extract_vs1(insn) + batch;  t_vectorRegisterModel = {...};
+    uint64_t const c_vectorRegisterModel_Vs1 = state.vectorRegisterModel.getVs1(t_vectorRegisterModel);
+    n25_V2_Unpack_Fixed = complete(state.vectorFixedDelayV2, t_vectorFixedDelayV2,
+        std::max<uint64_t>({(b == 0 ? n24_V_DISP_stg : n26_V2_Unpack_stg), c_..._Vs1, c_..._Vs2}));
+    ...
+    // Writes of this batch
+    state.V2_Unpack_stg = n26_V2_Unpack_stg;  ...
+  }
+  // Deferred writes
+  state.IF_stg = n8_IF_stg;  ...
+}
+```
+
+`complete(model, t, ready)` calls `model.schedule(t, ready)` if the model
+implements it, else returns `ready + model.getDelay(t)`.
+
+### 6.4 DBT code
+
+Mach-V translates an instruction while it executes it in the interpreter.
+`perf::on<id>()` runs `sched_<F>()` for that execution and, while a block is
+being recorded, passes `emit_<F>` to the JIT (`GCCJIT::perf_arm()`).
+`GCCJIT::prelude()` calls it when it creates the instruction's block. The
+model code therefore sits at the start of the instruction's block, before its
+semantics, and sees the register values before the instruction executes.
+
+`emit_<F>()` uses `perf::Emitter` (`include/perf/emitter.hpp`):
+
+| Emitter method | Emits |
+|---|---|
+| `constant(v)` | A `uint64_t` constant (static trace values, delays) |
+| `load(addr)`, `store(addr, v)` | Access to a timing variable or model field at a fixed address |
+| `push(buf, n, v)` | `TimingBuffer<n>::push` |
+| `reg(r)`, `csr(c)` | Guest register/CSR value |
+| `add(a, b)`, `sat_sub(v, k)`, `max({...})` | Max-plus arithmetic; `max` is branchless (`b ^ ((a ^ b) & -(a > b))`) |
+| `local(v)` | Stores a value in a new local, so it is evaluated once and in order |
+| `call(name, args)`, `call_void(...)` | Call of an exported function (imported into the block's context once) |
+
+Static trace values are constants, and models with `_addr`/`pure_delay`
+(§4.2) are inlined. With the register model and the timing variables at fixed
+addresses, a scalar instruction's model is a short sequence of loads, `cmov`s
+and stores. Functions with a batched section (or `$batch`) are emitted as one
+call of `machv_perf_sched_<F>`. That is option (a) of the design document:
+vector instructions already call into softvector, so the extra call costs
+little in comparison.
+
+The interpreter and DBT paths must produce identical timing. This is checked
+by running each program both ways (§8.3).
+
+---
+
+## 7. Integration into Mach-V
+
+| Part | Location |
+|---|---|
+| Build | `cmake/perf.cmake`: `cpp` preprocessing, generator run at build time, `MACHV_PERF` define, include directories |
+| CMake options | `PERF_MODEL` (description, empty: off), `PERF_VARIANT`, `PERF_TRACE` |
+| Build script | `scripts/tvbuild.sh --perf <model> [--perf-variant <v>] [--perf-trace] [--etiss-layout]` builds into `build-perf/` |
+| Hook | `include/perf/perf.hpp`: `MACHV_PERF_HOOK(<insn>)` in every handler generated by `scripts/gen-decoder.py`, empty without `MACHV_PERF` |
+| Instruction ids | `enum class InsnId` (prefix `i_`) in `include/decoder/instructions.hpp`, generated |
+| Emitter | `include/perf/emitter.hpp`, `src/perf/emitter.cpp`; JIT hook in `GCCJIT::prelude()` |
+| Helpers | `include/perf/timing.hpp`: `TimingBuffer`, `sext`, `sat_sub`, `complete` |
+| Output | At exit: estimated cycles (`State::cycles()`: maximum of all timing variables) and CPI |
+| Timing trace | With `PERF_TRACE`: the CSV file named by `MACHV_PERF_TRACE` gets the primary stages after each instruction, the same format as the ETISS estimator |
+| Memory layout | `MEMORY_ROM_BASE`/`MEMORY_RAM_BASE` (`--etiss-layout`: `0x100000`/`0x200000`) to run ETISS-linked ELFs |
+
+The performance model is optional: without `PERF_MODEL`, nothing of it is
+compiled in, and the default build and `build/` are unaffected.
+
+Generated scheduling functions are evaluated for every executed instruction.
+With the CV32E40P model on embench `aha-mont64`, the simulator runs at about
+158 MIPS (DBT) and 253 MIPS (interpreter), compared to 261 and 557 MIPS
+without the model.
+
+---
+
+## 8. Processor models and validation
+
+### 8.1 Mach-V descriptions (`processor-models/machv/`)
+
+| Description | Contents |
+|---|---|
+| `CV32E40P.corePerfDsl` | Port of the CV32E40P description (models: `StandardRegisterModel`, `StaticBranchPredictModel`, dividers) |
+| `CV32E40X_Vicuna2.corePerfDsl` + `Vicuna2_Pipeline.corePerfDsl`, `Vicuna2_uAMapping.corePerfDsl` | Port of the calibrated CV32E40X + Vicuna2 description, VLEN of the Mach-V build |
+
+The ETISS originals are kept in the calibration workspace
+(`~/projects/perf-est-v2/etiss-pe/code_gen/descriptions/core_perf_dsl`).
+
+### 8.2 Vicuna2 port
+
+Changes against the ETISS description:
+- **Instruction groups.** riscv-opcodes names. Forms that ETISS decodes once
+  for all NF are listed per NF (macros `NF_2_8`, `NF_WHOLE`).
+- **Batches.** `V1`/`V2` are batched; the batch count and the batch-dependent
+  register indices are trace values per group.
+- **Operands.** The operands of a batch gate its unpack resource
+  (`uA_V2_Unpack_Fixed_Vs12 ({Vs1, Vs2} -> V2_Unpack_Fixed)` etc.) instead of
+  separate operand microactions.
+- **Dispatcher and offload.** `early-release` and `Constraint` (§2.2, §2.3).
+- **Models.**
+  - `VectorRegisterModel` (RAW/WAW scoreboard) and `VectorUnitSignals`
+    (scalar↔vector signals) replace `VectorBatchHandModel`.
+  - The eight WAW connectors (`MaxVdGroupWide`, `...Nf`, `...Seg`, ...) are
+    one connector plus the trace value `vdRegs`.
+  - `VectorWritePort` implements the shared write port with `schedule()`.
+- **Trace values computed by ETISS macros** (unaligned element addresses,
+  inactive mask bits) are C++ functions in `models/Vicuna2/TraceValues.hpp`.
+
+### 8.3 Validation
+
+`scripts/perf-compare.py` compares Mach-V's timing trace with the trace of
+the ETISS estimator (ETISS backend + `compact-schedule.py`, calibrated against
+the Vicuna2 RTL). It compares the timing variable of every primary stage
+after every instruction. Mach-V runs the unchanged ETISS ELFs
+(`--etiss-layout`).
+
+| Check | Result |
+|---|---|
+| 58 reference programs (calibration patterns, vector kernels, embench), interpreter | 58/58 identical |
+| Same, DBT with every block compiled (`MACHV_COMPILE_THRESHOLD=1`) | 58/58 identical |
+| 150 riscv-vector-tests, DBT vs. interpreter timing trace | identical |
+| CV32E40P on embench, DBT vs. interpreter cycles | identical |
+
+The reference contains one artifact of the script, which the port reproduces
+on purpose. The script did not apply the X-interface offload rule to `vset*`,
+because its text matching missed those lines. Applying the rule anyway
+changes intermediate timing; in `nettle-aes` the next instruction's fetch
+moves by 84 cycles. The port keeps the reference behaviour with
+`when V_IQ_stg`. Whether `vset*` should be included is a calibration question
+for the RTL.
+
+---
+
+## 9. Removed parts of upstream
+
+The fork only keeps the frontend, the meta-models and `machv_jit`:
+
+| Removed | Upstream purpose |
+|---|---|
+| `backends/estimator_generator`, `backends/estimator_gen`, `backends/metaMathModel` | ETISS performance estimator code (current and legacy) |
+| `backends/monitor_extractor` | Monitor description for ETISS trace channels |
+| `backends/structure_viewer`, `backends/schedule_viewer`, `backends/graph_printer` | Documentation/graph output |
+| `backends/common` | Directory helpers of the above |
+| `CorePerfDSLListener.py` | Unused generated listener |
+
+`run.py` therefore only accepts the description, `-o`, `-d`, `--variant` and
+`--instr_dict`. The requirements are `antlr4-python3-runtime==4.9.3`, plus
+`antlr4-tools` to regenerate the parser; `mako` and `graphviz` are no longer
+needed.
+
+---
+
+## 10. Limitations and open points
+
+- **One section per function.** A scheduling function may contain at most one
+  batched section, and sections cannot be nested.
+- **JIT loops.** Functions with a section are called from translated code, not
+  inlined. Emitting the loop as libgccjit blocks is possible if it becomes
+  important. `GCCJIT::prelude()` would then have to return the loop's exit
+  block, while the instruction's entry block stays the jump target.
+- **Applicability by usage.** Constraints apply by stage usage (`when`). There
+  is no way to restrict a constraint to instruction groups directly.
+- **Same-instruction constraints and cycles.** A constraint `S >= T` must not
+  create a cycle (`T` depending on `S`); the generator reports cycles as
+  errors.
+- **Out-of-order effects.** As in the paper, effects that are not visible in
+  the executed instruction stream are not modelled. Examples: wrong-path
+  fetches, and out-of-order completion beyond what capacities and output
+  buffers express.
+- **Other models.** Only CV32E40P and CV32E40X + Vicuna2 are ported. CVA6
+  needs its cache and branch prediction models ported.
+- **Version control.** `processor-models/` is currently gitignored.

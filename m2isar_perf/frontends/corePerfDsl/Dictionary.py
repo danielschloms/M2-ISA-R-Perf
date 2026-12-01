@@ -78,6 +78,8 @@ class Dictionary():
 
         self.microactionAssignments = {}
         self.resourceAssignments = {}
+
+        self.constraints = []
         
     ## Interface functions
         
@@ -208,20 +210,22 @@ class Dictionary():
         vuAction.virtualAlias = virAlias_
         self.__addInstance(vuAction, "Microaction")        
         
-    def addStage(self, name_, paths_, capacity_, hasOutputBuffer_):
+    def addStage(self, name_, paths_, capacity_, hasOutputBuffer_, earlyRelease_=0):
         stage = StructuralModel.Stage()
         stage.name = name_
         stage.paths = paths_
         stage.capacity = capacity_
         stage.hasOutputBuffer = hasOutputBuffer_
+        stage.earlyRelease = earlyRelease_
         self.__addInstance(stage, "Stage")
 
-    def addPipeline(self, name_, components_, isParallel_, blockPipelines_):
+    def addPipeline(self, name_, components_, isParallel_, blockPipelines_, batchCount_=None):
         pipe = StructuralModel.Pipeline()
         pipe.name = name_
         pipe.components = components_
         pipe.isParallel = isParallel_
         pipe.blockPipelines = blockPipelines_
+        pipe.batchCount = batchCount_
         self.__addInstance(pipe, "Pipeline")
 
     def addVariant(self, name_, pipe_, core_, conModels_, resAssigns_, uActionAssigns_):
@@ -235,6 +239,16 @@ class Dictionary():
         
         self.resourceAssignments[name_] = resAssigns_
         self.microactionAssignments[name_] = uActionAssigns_
+
+    def addConstraint(self, target_, kind_, ref_, offset_, conditions_=[], line_=0):
+        constraint = StructuralModel.Constraint()
+        constraint.target = target_
+        constraint.kind = kind_
+        constraint.ref = ref_
+        constraint.offset = offset_
+        constraint.conditions = list(conditions_)
+        constraint.line = line_
+        self.constraints.append(constraint)
 
     def addInstructionGroup(self, name_, instructions_):
         gr = InstructionGroup()

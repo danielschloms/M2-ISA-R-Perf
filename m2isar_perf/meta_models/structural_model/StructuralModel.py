@@ -37,6 +37,8 @@ class Variant(FrozenBase):
         
         self.instructions = []
 
+        self.constraints = [] # Constraint instances of this variant
+
         super().__init__()
 
     def addModel(self, model_):
@@ -133,6 +135,7 @@ class Pipeline(FrozenBase):
         self.isParallel = False
         self.blockPipelines = [] # List of pipelines blocked by THIS pipeline
         self.blockedByPipelines = [] # List of pipelines which are blocking THIS pipeline
+        self.batchCount = None # TraceValue with the number of batches, if this pipeline is a batched section
         
         super().__init__()
 
@@ -149,6 +152,18 @@ class Pipeline(FrozenBase):
             
     def isTopPipeline(self):
         return self.parent is None
+
+    def isBatched(self):
+        return self.batchCount is not None
+
+    # Returns the batched pipeline this pipeline belongs to (itself or an ancestor), or None
+    def getBatchedPipeline(self):
+        comp = self
+        while comp is not None:
+            if type(comp) is Pipeline and comp.isBatched():
+                return comp
+            comp = comp.parent
+        return None
         
     # Return all microactions located in (sub-) stages of this pipeline
     def getAllMicroactions(self):
@@ -254,6 +269,7 @@ class Stage(FrozenBase):
         self.paths = [] # List of parallel microactions and/or sub-pipelines in stage
         self.capacity = 0
         self.hasOutputBuffer = False
+        self.earlyRelease = 0 # Cycles before its completion, at which the stage releases its predecessor
         
         super().__init__()
 
@@ -275,6 +291,13 @@ class Stage(FrozenBase):
 
     def isPrimaryStage(self):
         return (self.getParentStage() is None)
+
+    # Returns the batched pipeline (section) this stage belongs to, or None
+    def getBatchedPipeline(self):
+        return self.parent.getBatchedPipeline()
+
+    def hasSubPipelines(self):
+        return len(self.getPipelines()) > 0
     
     def isSubStage(self):
         return not self.isPrimaryStage()
@@ -485,3 +508,30 @@ class TraceValueAssignment(FrozenBase):
 
     def getDescription(self):
         return self.description
+
+class Constraint(FrozenBase):
+    """Additional timing constraint: target >= term + offset (see CorePerfDSL.g4)."""
+
+    STAGE = "stage"         # Stage of the same instruction
+    PREV = "prev"           # Stage of the previous instruction (batch)
+    CONNECTOR = "connector" # Connector, read from its connector model
+
+    def __init__(self):
+        self.target = None # Stage
+        self.kind = ""
+        self.ref = None # Stage or Connector
+        self.offset = 0
+        self.conditions = [] # Further stages the instruction must use
+        self.line = 0
+
+        super().__init__()
+
+    # Stages that an instruction must use for the constraint to apply
+    def getStages(self):
+        stages = [self.target] + self.conditions
+        if self.kind in (Constraint.STAGE, Constraint.PREV):
+            stages.append(self.ref)
+        return stages
+
+    def appliesTo(self, instr_):
+        return all(st.isUsedBy(instr_) for st in self.getStages())

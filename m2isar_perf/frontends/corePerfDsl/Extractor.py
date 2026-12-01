@@ -17,6 +17,7 @@
 from .parser_gen import CorePerfDSLVisitor
 
 from .Dictionary import UnresolvedReference
+from meta_models.structural_model import StructuralModel
 from . import Defs
 
 class ExtractLevel:
@@ -214,15 +215,18 @@ class Extractor(CorePerfDSLVisitor):
             # Check for attributes
             capacity = 1
             hasOutputBuffer = False
+            earlyRelease = 0
             if ctx.attributes:
                 for attr_i in ctx.attributes:
                     if attr_i.capacity:
                         capacity = int(attr_i.capacity.text)
+                    if attr_i.release:
+                        earlyRelease = int(attr_i.release.text)
                     if attr_i.getText() == "output-buffer":
                         hasOutputBuffer = True
 
             pathRefs = [self.visit(p) for p in ctx.paths] # microaction or pipeline refs
-            self.dictionary.addStage(ctx.name.text, pathRefs, capacity, hasOutputBuffer)
+            self.dictionary.addStage(ctx.name.text, pathRefs, capacity, hasOutputBuffer, earlyRelease)
 
     def visitMicroactionMapping(self, ctx):
         if self.level.isLevel("STAGES_AND_MICROACTION_MAPPING"):
@@ -236,10 +240,12 @@ class Extractor(CorePerfDSLVisitor):
         if self.level.isLevel("PIPELINES"):
             
             # Check for attributes
-            if ctx.attribute:
-                blockPipelineRefs = [self.visit(pipe) for pipe in ctx.attribute.blockPipelines]
-            else:
-                blockPipelineRefs = []
+            blockPipelineRefs = []
+            batchCount = None
+            for attr_i in ctx.attributes:
+                blockPipelineRefs.extend(self.visit(pipe) for pipe in attr_i.blockPipelines)
+                if attr_i.batchCount is not None:
+                    batchCount = self.visit(attr_i.batchCount)
                 
             # Read components
             isParallel = False
@@ -249,7 +255,9 @@ class Extractor(CorePerfDSLVisitor):
                 isParallel = True
                 compRefs = self.visit(ctx.parallelComponentList)
                 
-            self.dictionary.addPipeline(ctx.name.text, compRefs, isParallel, blockPipelineRefs)
+            if batchCount is not None and isParallel:
+                raise RuntimeError(f"Batched pipeline {ctx.name.text} must be sequential [Line: {ctx.start.line}]")
+            self.dictionary.addPipeline(ctx.name.text, compRefs, isParallel, blockPipelineRefs, batchCount)
 
     def visitPipeline_sequential(self, ctx):
         if self.level.isLevel("PIPELINES"):
@@ -261,6 +269,27 @@ class Extractor(CorePerfDSLVisitor):
             
     # Level:CORE_PERF_MODEL definitinons
              
+    def visitConstraint(self, ctx):
+        if self.level.isLevel("PIPELINES"):
+            target = self.visit(ctx.target)
+            term = ctx.term
+            if term.isPrev is not None:
+                kind = StructuralModel.Constraint.PREV
+                ref = self.visit(term.prevStage)
+            else:
+                ref = self.dictionary.getInstance(term.ref.text, "Stage", ctx.start.line)
+                kind = StructuralModel.Constraint.STAGE
+                if type(ref) is UnresolvedReference:
+                    ref = self.__resolveReference(term.ref.text, "Connector", ctx.start.line)
+                    kind = StructuralModel.Constraint.CONNECTOR
+            offset = 0
+            if term.offset is not None:
+                offset = int(term.offset.text)
+                if term.sign.text == "-":
+                    offset = -offset
+            conditions = [self.visit(c) for c in ctx.conditions]
+            self.dictionary.addConstraint(target, kind, ref, offset, conditions, ctx.start.line)
+
     def visitCorePerfModel(self, ctx):
         if self.level.isLevel("CORE_PERF_MODEL"):
             conModelRefs = [self.visit(cM) for cM in ctx.conModels]

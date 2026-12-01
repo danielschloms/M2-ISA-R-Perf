@@ -17,49 +17,31 @@
 #
 
 import argparse
-import pathlib
-import pickle
 import sys
 
 from common import common as cf
 
-from frontends.corePerfDsl import api as Frontend # TODO: Change from API to Class format 
+from frontends.corePerfDsl import api as Frontend
 
 from meta_models.scheduling_model.SchedulingTransformer import SchedulingTransformer
 
-from backends.monitor_extractor import api as backend_monitor_extractor # TODO: Change from API to Class format 
-from backends.structure_viewer.StructuralModelViewer import StructuralModelViewer
-from backends.schedule_viewer.SchedulingModelViewer import SchedulingModelViewer
-from backends.estimator_generator.EstimatorGenerator import EstimatorGenerator
+from backends.machv_jit.MachvJitGenerator import MachvJitGenerator
 
 # Read command line arguments
-argParser = argparse.ArgumentParser()
-argParser.add_argument("description", help="File containing the description of the performance model.")
+argParser = argparse.ArgumentParser(description="Generate the performance model of a CorePerfDSL description for the Mach-V simulator")
+argParser.add_argument("description", help="File containing the description of the performance model (.corePerfDsl)")
 argParser.add_argument("-o", "--output_dir", help="Directory to store generated files")
-argParser.add_argument("-c", "--code_gen", action="store_true", help="Generate estimator code")
-argParser.add_argument("-m", "--monitor_description", action="store_true", help="Generate monitor description")
-argParser.add_argument("-i", "--info_print", action="store_true", help="Generate info/debug/doc prints")
-argParser.add_argument("-d", "--dump_dir", help="Directory to dump intermediatly generated models.")
+argParser.add_argument("-d", "--dump_dir", help="Directory to dump the intermediate structural model")
+argParser.add_argument("--variant", help="Only generate this variant (CorePerfModel), directly into the output directory")
+argParser.add_argument("--instr_dict", help="riscv-opcodes instr_dict.json of the Mach-V decoder, to check instruction names")
 args = argParser.parse_args()
 
-# Resolve outDir
-outDir = cf.resolveOutDir(args.output_dir, __file__, 1)
-
-# Call frontend to generate structural-model
-if args.description.endswith('.corePerfDsl'):
-    structModel = Frontend.execute(args.description, args.dump_dir)
-else:
+if not args.description.endswith('.corePerfDsl'):
     sys.exit("FATAL: Description format is not supported. Currently only supporting files of type .corePerfDsl")
 
-# Call model transformer (structural -> scheduling model) if applicable
-if args.code_gen or args.info_print:
-    schedModel = SchedulingTransformer().transform(structModel)
+outDir = cf.resolveOutDir(args.output_dir, __file__, 1)
 
-# Call applicable backends
-if args.monitor_description:
-    backend_monitor_extractor.execute(structModel, outDir)
-if args.code_gen:
-    EstimatorGenerator().execute(schedModel, outDir)
-if args.info_print :
-    #StructuralModelViewer().execute(structModel, outDir)
-    SchedulingModelViewer().execute(schedModel, outDir)
+# Frontend (structural model), transformation (scheduling model), backend
+structModel = Frontend.execute(args.description, args.dump_dir)
+schedModel = SchedulingTransformer().transform(structModel)
+MachvJitGenerator(args.instr_dict, args.variant).execute(schedModel, structModel, outDir)

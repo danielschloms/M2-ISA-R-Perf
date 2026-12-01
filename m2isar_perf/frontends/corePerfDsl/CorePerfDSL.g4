@@ -5,7 +5,7 @@ top : (corePerfModel_sec
     )* EOF
 ;
 
-corePerfModel_sec : virtual_def | connector_def | resource_def | microaction_def | stage_def | pipeline_def | corePerfModel_def ;
+corePerfModel_sec : virtual_def | connector_def | resource_def | microaction_def | stage_def | pipeline_def | constraint_def | corePerfModel_def ;
 externModel_sec : traceValue_def | connectorModel_def | resourceModel_def | model_def ;
 instruction_sec : instrGroup_def | microactionMapping_def | traceValueMapping_def ;
 
@@ -95,14 +95,17 @@ pipeline_def : 'Pipeline' (pipeline |  pipeline_list);
 pipeline_list : '{' pipeline (',' pipeline)* '}';
 
 pipeline : name=ID // Pipeline name
-('[' attribute=pipeline_attr ']')? // Attributes (optional)
+('[' attributes+=pipeline_attr (',' attributes+=pipeline_attr)* ']')? // Attributes (optional)
 '(' (sequentialComponentList=pipeline_sequential | parallelComponentList=pipeline_parallel) ')'; // Concatination of components (stages and/or (sub-)pipelines)
 
 pipeline_sequential : components+=stageOrPipeline_ref ('->' components+=stageOrPipeline_ref)* ;
 
 pipeline_parallel : components+=stageOrPipeline_ref '|' components+=stageOrPipeline_ref ('|' components+=stageOrPipeline_ref)* ;
 
-pipeline_attr : 'blocks' ':' (blockPipelines+=pipeline_ref | '{' blockPipelines+=pipeline_ref (',' blockPipelines+=pipeline_ref)* '}');
+pipeline_attr : 'blocks' ':' (blockPipelines+=pipeline_ref | '{' blockPipelines+=pipeline_ref (',' blockPipelines+=pipeline_ref)* '}')
+	      // Batched section: the pipeline is passed once per batch, the trace
+	      // value gives the number of batches of an instruction
+	      | 'batched' ':' batchCount=traceValue_ref ;
 
 //////////////////////////// STAGE ////////////////////////////
 
@@ -115,7 +118,24 @@ stage : name=ID // Stage name
 '(' paths+=microactionOrPipeline_ref (',' paths+=microactionOrPipeline_ref)* ')';// List of microactions and/or (sub-)pipelines (required)
 
 stage_attr : 'capacity' ':' capacity=INT
-	   | 'output-buffer' ;
+	   | 'output-buffer'
+	   // The stage releases its predecessor this many cycles before it completes
+	   | 'early-release' ':' release=INT ;
+
+//////////////////////////// CONSTRAINT ////////////////////////////
+// Additional timing constraint on the completion of a stage. Applies to an
+// instruction only if it uses all stages named in the constraint (including
+// the optional `when` stages).
+//   S >= T [+|- n]        stage T of the same instruction
+//   S >= prev(T) [+|- n]  stage T of the previous instruction (batch)
+//   S >= C [+|- n]        connector C (read from its connector model)
+// Negative offsets saturate at 0.
+
+constraint_def : 'Constraint' (constraint | '{' constraint (',' constraint)* '}');
+
+constraint : target=stage_ref '>=' term=constraint_term ('when' conditions+=stage_ref (',' conditions+=stage_ref)*)? ;
+
+constraint_term : (isPrev='prev' '(' prevStage=stage_ref ')' | ref=ID) (sign=('+'|'-') offset=INT)? ;
 
 //////////////////////////// MICROACTION ////////////////////////////
 

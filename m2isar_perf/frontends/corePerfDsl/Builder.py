@@ -103,6 +103,25 @@ class Builder():
 
             # Establish link between stages and pipelines (parent components, blocking pipelines)
             variant.resolvePipelineStructure()
+
+            # Constraints on the stages of this variant
+            variantStages = variant.getAllStages()
+            for con_i in dictionary_cpy.constraints:
+                if not all(st in variantStages for st in con_i.getStages()):
+                    continue
+                if con_i.kind == StructuralModel.Constraint.CONNECTOR and con_i.ref.connectorModel is None:
+                    raise RuntimeError(f"Constraint on {con_i.target.name} [Line: {con_i.line}]: connector {con_i.ref.name} is not driven by a model of variant {variant.name}")
+                variant.constraints.append(con_i)
+
+            # Batched pipelines (sections) must not be nested, and their first stage must not contain sub-pipelines
+            for pipe_i in [variant.pipeline] + variant.pipeline.getAllSubPipelines():
+                if not pipe_i.isBatched():
+                    continue
+                if pipe_i.parent is not None and pipe_i.parent.getBatchedPipeline() is not None:
+                    raise RuntimeError(f"Batched pipeline {pipe_i.name} is nested in another batched pipeline")
+                for st_i in pipe_i.getFirstStages():
+                    if st_i.hasSubPipelines():
+                        raise RuntimeError(f"First stage {st_i.name} of batched pipeline {pipe_i.name} must not contain sub-pipelines")
                 
             # Add finalized variant to TopModel
             top.variants.append(variant)
