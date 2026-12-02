@@ -24,8 +24,9 @@ containing
                    Mach-V). Functions with a batched section are emitted as a
                    call of sched_<F>().
   - perf::on<InsnId>(): the per-instruction hook called by the decoder,
-  - extern "C" wrappers of model methods and dynamic trace values, which
-    translated code calls by name.
+  - wrappers of model methods and dynamic trace values, which translated code
+    calls through constant function pointers (declared in the header, so the
+    emit_<F>() functions can take their address).
 
 Semantics, compared to the ETISS estimator backend:
   - Nodes are evaluated in topological order (not breadth first).
@@ -420,7 +421,7 @@ class FunctionGen:
         ]
         if self.needs_call():
             lines.append(
-                f'  e.call_void("{self.gen.sched_wrapper_name(cpp_name)}", {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}});'
+                f'  e.call_void(&{self.gen.sched_wrapper_name(cpp_name)}, {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}});'
             )
             lines.append("}")
             return "\n".join(lines)
@@ -444,7 +445,7 @@ class FunctionGen:
                     rv = f"e.csr({csr})"
                 else:
                     fn = self.gen.dynamic_trace_fn(expr)
-                    rv = f'e.call("{fn}", {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}})'
+                    rv = f'e.call(&{fn}, {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}})'
                 lines.append(f"  auto *const r_{tv} = e.local({rv});")
         for model in self.used_models.values():
             fields = ", ".join(f"tv_{tv}" for tv in model.trace_values)
@@ -469,7 +470,7 @@ class FunctionGen:
                     if key not in getters:
                         var = f"c_{model.name}_{edge.name}"
                         getters[key] = var
-                        call = f'e.call("{self.gen.wrapper_name(model, "get" + edge.name)}", {args(model)})'
+                        call = f'e.call(&{self.gen.wrapper_name(model, "get" + edge.name)}, {args(model)})'
                         if self.model_all_static(model):
                             lines.append(
                                 f"  gcc_jit_rvalue *{var} = nullptr;\n"
@@ -490,7 +491,7 @@ class FunctionGen:
                 value = f"e.max({{{', '.join(inputs)}}})"
             if node.hasDynamicDelay():
                 model = self.gen.models[node.getResourceModel().name]
-                call = f'e.call("{self.gen.wrapper_name(model, "complete")}", {args(model, value)})'
+                call = f'e.call(&{self.gen.wrapper_name(model, "complete")}, {args(model, value)})'
                 if self.model_all_static(model):
                     value = (
                         f"[&]() -> gcc_jit_rvalue * {{ if constexpr (requires {{ requires decltype(state.{model.name})::pure_delay; }}) {{"
@@ -516,7 +517,7 @@ class FunctionGen:
                     lines.append(f"  e.store(&state.{tvar.name}, {var});")
             else:
                 model = self.gen.models[edge.getConnectorModel().name]
-                call = f'e.call_void("{self.gen.wrapper_name(model, "set" + edge.name)}", {args(model, var)});'
+                call = f'e.call_void(&{self.gen.wrapper_name(model, "set" + edge.name)}, {args(model, var)});'
                 if self.model_all_static(model):
                     lines.append(
                         f"  if constexpr (requires {{ state.{model.name}.{edge.name}_addr(t_{model.name}); }}) {{\n"
@@ -698,7 +699,10 @@ class MachvJitGenerator:
             out.append(sched.replace("@NAME@", cpp_name))
             out.append("")
 
-        out += ["#ifndef INTERPRETED", "", "// --- Scheduling functions (JIT) ---", ""]
+        out.append("// Called by translated code through constant function pointers")
+        for signature, _ in self.wrappers(functions):
+            out.append(f"{signature};")
+        out += ["", "#ifndef INTERPRETED", "", "// --- Scheduling functions (JIT) ---", ""]
         for _, (cpp_name, emit, _, _) in functions.items():
             out.append(emit)
             out.append("")
@@ -761,6 +765,38 @@ class MachvJitGenerator:
         ]
         return "\n".join(out)
 
+    def wrappers(self, functions):
+        """(signature, body) of every function translated code calls."""
+        result = []
+        for model in self.models.values():
+            params = ", ".join(f"uint64_t {tv}" for tv in model.trace_values)
+            trace = f"perf::{model.trace_struct}{{{', '.join(model.trace_values)}}}"
+            for method, kind in model.methods.items():
+                name = self.wrapper_name(model, method)
+                if kind == "set":
+                    all_params = ", ".join(p for p in ("uint64_t time", params) if p)
+                    result.append((f"void {name}({all_params})", f"perf::state.{model.name}.{method}({trace}, time);"))
+                elif kind == "complete":
+                    all_params = ", ".join(p for p in ("uint64_t ready", params) if p)
+                    result.append((f"uint64_t {name}({all_params})", f"return perf::complete(perf::state.{model.name}, {trace}, ready);"))
+                else:
+                    result.append((f"uint64_t {name}({params})", f"return perf::state.{model.name}.{method}({trace});"))
+        for cpp, name in self.dynamic_exprs.items():
+            result.append((
+                f"uint64_t {name}(CPU *cpu_, uint64_t insn_, uint64_t pc_)",
+                "[[maybe_unused]] CPU &cpu = *cpu_;"
+                " [[maybe_unused]] auto const insn = static_cast<Instruction>(insn_);"
+                " [[maybe_unused]] auto const pc = static_cast<reg_t>(pc_);"
+                f" return {cpp};",
+            ))
+        for _, (cpp_name, _, _, needs_call) in functions.items():
+            if needs_call:
+                result.append((
+                    f"void {self.sched_wrapper_name(cpp_name)}(CPU *cpu, uint64_t insn, uint64_t pc)",
+                    f"sched_{cpp_name}(*cpu, static_cast<Instruction>(insn), static_cast<reg_t>(pc));",
+                ))
+        return result
+
     def gen_source(self, variant, functions):
         out = [
             "// AUTO-GENERATED by M2-ISA-R-Perf (backend machv_jit), do not edit.",
@@ -773,47 +809,11 @@ class MachvJitGenerator:
             "",
             "State state{};",
             "",
-            "// Called by translated code (by name, C linkage)",
-            'extern "C" {',
-            "",
+            "// Called by translated code through constant function pointers",
         ]
-        for model in self.models.values():
-            params = ", ".join(f"uint64_t {tv}" for tv in model.trace_values)
-            trace = f"perf::{model.trace_struct}{{{', '.join(model.trace_values)}}}"
-            for method, kind in model.methods.items():
-                name = self.wrapper_name(model, method)
-                if kind == "set":
-                    all_params = ", ".join(p for p in ("uint64_t time", params) if p)
-                    out.append(f"void {name}({all_params}) {{ perf::state.{model.name}.{method}({trace}, time); }}")
-                elif kind == "complete":
-                    all_params = ", ".join(p for p in ("uint64_t ready", params) if p)
-                    out.append(f"uint64_t {name}({all_params}) {{ return perf::complete(perf::state.{model.name}, {trace}, ready); }}")
-                else:
-                    out.append(f"uint64_t {name}({params}) {{ return perf::state.{model.name}.{method}({trace}); }}")
-        out.append("")
-        for cpp, name in self.dynamic_exprs.items():
-            out.append(
-                f"uint64_t {name}(CPU *cpu_, uint64_t insn_, uint64_t pc_) {{\n"
-                f"  [[maybe_unused]] CPU &cpu = *cpu_;\n"
-                f"  [[maybe_unused]] auto const insn = static_cast<Instruction>(insn_);\n"
-                f"  [[maybe_unused]] auto const pc = static_cast<reg_t>(pc_);\n"
-                f"  return {cpp};\n"
-                f"}}"
-            )
-        out.append("")
-        for _, (cpp_name, _, _, needs_call) in functions.items():
-            if needs_call:
-                out.append(
-                    f"void {self.sched_wrapper_name(cpp_name)}(CPU *cpu, uint64_t insn, uint64_t pc) {{"
-                    f" sched_{cpp_name}(*cpu, static_cast<Instruction>(insn), static_cast<reg_t>(pc)); }}"
-                )
+        for signature, body in self.wrappers(functions):
+            out.append(f"{signature} {{ {body} }}")
         out += [
-            "",
-            "#ifdef MACHV_PERF_TRACE",
-            "void machv_perf_trace_row() { trace_instruction(); }",
-            "#endif",
-            "",
-            '} // extern "C"',
             "",
             "} // namespace perf",
             "// NOLINTEND",

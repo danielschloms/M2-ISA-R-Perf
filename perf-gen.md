@@ -282,7 +282,7 @@ same trace value (e.g. from `[ALL]` and from groups), the last one wins.
 its address. Static values are computed at translation time and become
 constants in translated code. Dynamic values are evaluated at run time:
 - `$reg{$bitfield{f}}` and `$csr{<number>}` as direct register/CSR loads;
-- other expressions through a generated, exported function
+- other expressions through a generated function
   `machv_perf_tv_<n>(cpu, insn, pc)`.
 
 Descriptions that use `#include` or `#define` are run through `cpp -E -P -x c`.
@@ -436,8 +436,10 @@ For one variant, `perf_model.hpp` contains:
 - `perf::on<InsnId>(cpu, jit, insn)`: the hook Mach-V's decoder calls before
   executing an instruction.
 
-`perf_model.cpp` holds the `State` instance and the `extern "C"` functions
-that translated code calls by name:
+`perf_model.cpp` holds the `State` instance and the functions that
+translated code calls through constant function pointers (declared in
+`perf_model.hpp`, so `emit_<F>()` can take their address; nothing is called
+by name or needs to be exported):
 - model wrappers `machv_perf_<model>_<method>`;
 - dynamic trace values `machv_perf_tv_<n>`;
 - `machv_perf_sched_<F>` for functions with a batched section.
@@ -516,7 +518,7 @@ semantics, and sees the register values before the instruction executes.
 | `reg(r)`, `csr(c)` | Guest register/CSR value |
 | `add(a, b)`, `sat_sub(v, k)`, `max({...})` | Max-plus arithmetic; `max` is branchless (`b ^ ((a ^ b) & -(a > b))`) |
 | `local(v)` | Stores a value in a new local, so it is evaluated once and in order |
-| `call(name, args)`, `call_void(...)` | Call of an exported function (imported into the block's context once) |
+| `call(&fn, args)`, `call_void(&fn, ...)` | Call of a simulator function through a constant function pointer |
 
 Static trace values are constants, and models with `_addr`/`pure_delay`
 (§4.2) are inlined. With the register model and the timing variables at fixed
