@@ -644,6 +644,10 @@ class MachvJitGenerator:
             "#include <decoder/instructions.hpp>",
             "#include <perf/timing.hpp>",
             "#include <print>",
+            "#ifdef MACHV_PERF_TRACE",
+            "#include <array>",
+            "#include <perf/trace_format.hpp>",
+            "#endif",
         ]
         for model in self.models.values():
             out.append(f"#include <{model.link}>")
@@ -684,6 +688,14 @@ class MachvJitGenerator:
         out.append("  auto trace_row(std::FILE *file, uint64_t pc) const -> void {")
         out.append(f'    std::println(file, "{",".join("{}" for _ in range(len(traced) + 1))}", {", ".join([current(t) for t in traced] + ["pc"])});')
         out.append("  }")
+        out.append("#ifdef MACHV_PERF_TRACE")
+        out.append("  // Binary timing trace (perf/trace_format.hpp): the same stages")
+        out.append(f"  static constexpr size_t trace_count = {len(traced)};")
+        out.append(f'  static constexpr std::array<char const *, trace_count> trace_names{{{", ".join(f'"{t.name}"' for t in traced)}}};')
+        out.append("  [[nodiscard]] auto trace_values() const -> std::array<uint64_t, trace_count> {")
+        out.append(f"    return {{{', '.join(current(t) for t in traced)}}};")
+        out.append("  }")
+        out.append("#endif")
         out += [
             "};",
             "",
@@ -692,8 +704,16 @@ class MachvJitGenerator:
             "#ifdef MACHV_PERF_TRACE",
             "// Timing trace output (include/perf/perf.hpp), nullptr: off",
             "inline std::FILE *trace_file = nullptr;",
+            "// Binary format (perf/trace_format.hpp) instead of CSV",
+            "inline bool trace_binary = false;",
+            "inline trace::Writer<State::trace_count> trace_writer;",
             "inline auto trace_instruction(uint64_t const pc) -> void {",
-            "  if (trace_file != nullptr) {",
+            "  if (trace_file == nullptr) {",
+            "    return;",
+            "  }",
+            "  if (trace_binary) {",
+            "    trace_writer.record(trace_file, pc, state.trace_values());",
+            "  } else {",
             "    state.trace_row(trace_file, pc);",
             "  }",
             "}",
