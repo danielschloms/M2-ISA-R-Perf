@@ -26,7 +26,10 @@ containing
   - perf::on<InsnId>(): the per-instruction hook called by the decoder,
   - wrappers of model methods and dynamic trace values, which translated code
     calls through constant function pointers (declared in the header, so the
-    emit_<F>() functions can take their address).
+    emit_<F>() functions can take their address). Translated code keeps the
+    model state in locals (Mach-V's gccjit::StateCache), so every call that
+    may access it passes the memory it touches: the model object for model
+    wrappers, perf::State for sched wrappers.
 
 Semantics, compared to the ETISS estimator backend:
   - Nodes are evaluated in topological order (not breadth first).
@@ -421,7 +424,7 @@ class FunctionGen:
         ]
         if self.needs_call():
             lines.append(
-                f'  e.call_void(&{self.gen.sched_wrapper_name(cpp_name)}, {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}});'
+                f'  e.call_void(&{self.gen.sched_wrapper_name(cpp_name)}, {{e.ptr(&cpu), e.constant(insn), e.constant(pc)}}, {{&st, sizeof(st)}});'
             )
             lines.append("}")
             return "\n".join(lines)
@@ -455,6 +458,11 @@ class FunctionGen:
             items = ([extra] if extra else []) + [f"r_{tv}" for tv in model.trace_values]
             return "{" + ", ".join(items) + "}"
 
+        def touches(model):
+            # The wrapper may access the model, whose fields with <Con>_addr()
+            # translated code keeps in locals (perf::Touches)
+            return f"{{&state.{model.name}, sizeof(state.{model.name})}}"
+
         getters = {}
         writes = []
         for node in self.order:
@@ -470,7 +478,7 @@ class FunctionGen:
                     if key not in getters:
                         var = f"c_{model.name}_{edge.name}"
                         getters[key] = var
-                        call = f'e.call(&{self.gen.wrapper_name(model, "get" + edge.name)}, {args(model)})'
+                        call = f'e.call(&{self.gen.wrapper_name(model, "get" + edge.name)}, {args(model)}, {touches(model)})'
                         if self.model_all_static(model):
                             lines.append(
                                 f"  gcc_jit_rvalue *{var} = nullptr;\n"
@@ -491,7 +499,7 @@ class FunctionGen:
                 value = f"e.max({{{', '.join(inputs)}}})"
             if node.hasDynamicDelay():
                 model = self.gen.models[node.getResourceModel().name]
-                call = f'e.call(&{self.gen.wrapper_name(model, "complete")}, {args(model, value)})'
+                call = f'e.call(&{self.gen.wrapper_name(model, "complete")}, {args(model, value)}, {touches(model)})'
                 if self.model_all_static(model):
                     value = (
                         f"[&]() -> gcc_jit_rvalue * {{ if constexpr (requires {{ requires decltype(state.{model.name})::pure_delay; }}) {{"
@@ -517,7 +525,7 @@ class FunctionGen:
                     lines.append(f"  e.store(&state.{tvar.name}, {var});")
             else:
                 model = self.gen.models[edge.getConnectorModel().name]
-                call = f'e.call_void(&{self.gen.wrapper_name(model, "set" + edge.name)}, {args(model, var)});'
+                call = f'e.call_void(&{self.gen.wrapper_name(model, "set" + edge.name)}, {args(model, var)}, {touches(model)});'
                 if self.model_all_static(model):
                     lines.append(
                         f"  if constexpr (requires {{ state.{model.name}.{edge.name}_addr(t_{model.name}); }}) {{\n"
