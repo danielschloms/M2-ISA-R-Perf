@@ -642,7 +642,7 @@ node.
 | Emitter | `include/perf/emitter.hpp`, `src/perf/emitter.cpp`: `perf::Emitter`, `perf::arm_jit()` (uses the JIT's instruction hook and `gccjit::StateCache`) |
 | Helpers | `include/perf/timing.hpp`: `TimingBuffer`, `sext`, `sat_sub`, `complete` |
 | Output | At exit: estimated cycles (`State::cycles()`: maximum of all timing variables) and CPI |
-| Timing trace | With `PERF_TRACE`: the CSV file named by `MACHV_PERF_TRACE` gets the primary stages after each instruction, the same format as the ETISS estimator |
+| Timing trace | With `PERF_TRACE`: the CSV file named by `MACHV_PERF_TRACE` gets the primary stages after each instruction, the same format as the ETISS estimator, plus a last column `PC` (decimal) for matching the trace against other simulators |
 | Memory layout | `MEMORY_ROM_BASE`/`MEMORY_RAM_BASE` (`--etiss-layout`: `0x100000`/`0x200000`) to run ETISS-linked ELFs |
 
 The performance model is optional: without `PERF_MODEL`, nothing of it is

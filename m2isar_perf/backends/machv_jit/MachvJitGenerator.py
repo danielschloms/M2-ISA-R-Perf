@@ -678,10 +678,11 @@ class MachvJitGenerator:
         out.append("  // Completion time of the last stage that finished")
         out.append(f"  [[nodiscard]] auto cycles() const -> uint64_t {{ return std::max<uint64_t>({{{', '.join(reads)}}}); }}")
         out.append("")
-        out.append("  // Timing trace: the primary stages after each instruction (CSV)")
-        out.append(f'  static constexpr char const *trace_header = "{",".join(t.name for t in traced)}";')
-        out.append("  auto trace_row(std::FILE *file) const -> void {")
-        out.append(f'    std::println(file, "{",".join("{}" for _ in traced)}", {", ".join(current(t) for t in traced)});')
+        out.append("  // Timing trace: the primary stages after each instruction and its PC")
+        out.append("  // (decimal, so that every field parses as an integer) (CSV)")
+        out.append(f'  static constexpr char const *trace_header = "{",".join([t.name for t in traced] + ["PC"])}";')
+        out.append("  auto trace_row(std::FILE *file, uint64_t pc) const -> void {")
+        out.append(f'    std::println(file, "{",".join("{}" for _ in range(len(traced) + 1))}", {", ".join([current(t) for t in traced] + ["pc"])});')
         out.append("  }")
         out += [
             "};",
@@ -691,9 +692,9 @@ class MachvJitGenerator:
             "#ifdef MACHV_PERF_TRACE",
             "// Timing trace output (include/perf/perf.hpp), nullptr: off",
             "inline std::FILE *trace_file = nullptr;",
-            "inline auto trace_instruction() -> void {",
+            "inline auto trace_instruction(uint64_t const pc) -> void {",
             "  if (trace_file != nullptr) {",
-            "    state.trace_row(trace_file);",
+            "    state.trace_row(trace_file, pc);",
             "  }",
             "}",
             "#endif",
@@ -759,7 +760,7 @@ class MachvJitGenerator:
             "  constexpr auto index = function_index(id);",
             "  sched_fns[index](cpu, insn, cpu.pc);",
             "#ifdef MACHV_PERF_TRACE",
-            "  trace_instruction();",
+            "  trace_instruction(cpu.pc);",
             "#endif",
             "#ifndef INTERPRETED",
             "  if (jit.enabled) {",
