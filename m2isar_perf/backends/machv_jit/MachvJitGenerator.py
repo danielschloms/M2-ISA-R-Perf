@@ -741,7 +741,7 @@ class MachvJitGenerator:
         out += [
             "",
             "#ifndef INTERPRETED",
-            f"inline constexpr gccjit::PerfEmitFn emit_fns[] = {{{', '.join('&emit_' + n + '<State>' for n in fn_names)}}};",
+            f"inline constexpr EmitFn emit_fns[] = {{{', '.join('&emit_' + n + '<State>' for n in fn_names)}}};",
             "#endif",
             "",
             "// Called by the decoder before an instruction is executed",
@@ -755,7 +755,7 @@ class MachvJitGenerator:
             "#endif",
             "#ifndef INTERPRETED",
             "  if (jit.enabled) {",
-            "    jit.perf_arm(emit_fns[index], insn, cpu.pc);",
+            "    arm_jit(jit, emit_fns[index], insn, cpu.pc);",
             "  }",
             "#endif",
             "}",
