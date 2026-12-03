@@ -38,7 +38,7 @@ Semantics, compared to the ETISS estimator backend:
   - All writes (timing variables, connector setters) are deferred to the end
     of the scheduling function (of the batch, inside a batched section), so
     every read sees the state left by the previous instruction (batch).
-  - Batched sections (doc/perf-batched-sections.md in Mach-V): the nodes of a
+  - Batched sections (CHANGES.md §2.1): the nodes of a
     batched pipeline are evaluated once per batch, in a loop.
   - Negative node delays (constraint offsets, early-release) subtract,
     saturating at 0.

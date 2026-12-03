@@ -1,7 +1,7 @@
-# Performance model generation for Mach-V: M2-ISA-R-Perf and CorePerfDSL changes
+# Changes of this fork: M2-ISA-R-Perf and CorePerfDSL for Mach-V
 
-This document describes how the fork of M2-ISA-R-Perf in
-`thirdparty/M2-ISA-R-Perf` differs from upstream (v2.0):
+This document describes how this fork of M2-ISA-R-Perf (in Mach-V:
+`tools/M2-ISA-R-Perf`) differs from upstream (v2.0):
 - additions to the CorePerfDSL language;
 - changes to the structural and scheduling meta-models;
 - the new code generator backend `machv_jit`;
@@ -12,9 +12,10 @@ Generation of Fast and Accurate Software Performance Simulators From Compact
 Processor Descriptions* (IEEE TCAD 43(11), 2024), which this document calls
 "the paper". Its equation numbers are used throughout.
 
-The original design rationale for batched sections is in
-[perf-batched-sections.md](../../doc/perf-batched-sections.md). This document is the
-reference for what was built.
+It is the reference for what was built. It replaces the former `perf-gen.md`
+and `perf-batched-sections.md`: the design rationale of batched sections
+(problem, alternatives, open questions) is kept in
+[Appendix A](#appendix-a-design-of-batched-sections).
 
 Contents:
 
@@ -28,6 +29,7 @@ Contents:
 8. [Processor models and validation](#8-processor-models-and-validation)
 9. [Removed parts of upstream](#9-removed-parts-of-upstream)
 10. [Limitations and open points](#10-limitations-and-open-points)
+11. [Appendix A: Design of batched sections](#appendix-a-design-of-batched-sections)
 
 ---
 
@@ -84,7 +86,7 @@ unchanged. The grammar is `frontends/corePerfDsl/CorePerfDSL.g4`. The parser
 in `parser_gen/` is generated with ANTLR 4.9.3:
 
 ```sh
-cd thirdparty/M2-ISA-R-Perf/m2isar_perf/frontends/corePerfDsl
+cd tools/M2-ISA-R-Perf/m2isar_perf/frontends/corePerfDsl
 ../../../venv/bin/antlr4 -v 4.9.3 -o parser_gen -no-listener -visitor -Dlanguage=Python3 CorePerfDSL.g4
 ```
 
@@ -95,7 +97,8 @@ times, e.g. once per register of an LMUL register group. The number of passes
 is only known at run time, and the passes are pipelined behind each other.
 Upstream could only describe one pass per instruction; the Vicuna2 model
 therefore relied on a post-processing script (`compact-schedule.py`). The
-script rewrote the generated C++ with regular expressions to insert a loop.
+script rewrote the generated C++ with regular expressions to insert a loop
+(details in Appendix A).
 
 **Syntax.** A new pipeline attribute names the trace value with the number
 of batches:
@@ -503,33 +506,127 @@ implements it, else returns `ready + model.getDelay(t)`.
 
 Mach-V translates an instruction while it executes it in the interpreter.
 `perf::on<id>()` runs `sched_<F>()` for that execution and, while a block is
-being recorded, passes `emit_<F>` to the JIT (`GCCJIT::perf_arm()`).
-`GCCJIT::prelude()` calls it when it creates the instruction's block. The
-model code therefore sits at the start of the instruction's block, before its
+being recorded, calls `perf::arm_jit(jit, emit_<F>, insn, pc)`. That arms the
+JIT's generic instruction hook (`GCCJIT::arm_instruction_hook()`), which
+`GCCJIT::prelude()` runs when it creates the instruction's block. The model
+code therefore sits at the start of the instruction's block, before its
 semantics, and sees the register values before the instruction executes.
+
+The JIT knows nothing about the performance model: it offers the instruction
+hook and the state cache (§6.5), and `src/perf/emitter.cpp` uses both.
 
 `emit_<F>()` uses `perf::Emitter` (`include/perf/emitter.hpp`):
 
 | Emitter method | Emits |
 |---|---|
 | `constant(v)` | A `uint64_t` constant (static trace values, delays) |
-| `load(addr)`, `store(addr, v)` | Access to a timing variable or model field at a fixed address |
+| `load(addr)`, `store(addr, v)` | Access to a timing variable or model field at a fixed address, kept in a local of the block function (§6.5) |
 | `push(buf, n, v)` | `TimingBuffer<n>::push` |
 | `reg(r)`, `csr(c)` | Guest register/CSR value |
 | `add(a, b)`, `sat_sub(v, k)`, `max({...})` | Max-plus arithmetic; `max` is branchless (`b ^ ((a ^ b) & -(a > b))`) |
 | `local(v)` | Stores a value in a new local, so it is evaluated once and in order |
-| `call(&fn, args)`, `call_void(&fn, ...)` | Call of a simulator function through a constant function pointer |
+| `call(&fn, args[, touches])`, `call_void(&fn, ...)` | Call of a simulator function through a constant function pointer. `touches` names the memory the function may access (§6.5) |
 
 Static trace values are constants, and models with `_addr`/`pure_delay`
-(§4.2) are inlined. With the register model and the timing variables at fixed
-addresses, a scalar instruction's model is a short sequence of loads, `cmov`s
-and stores. Functions with a batched section (or `$batch`) are emitted as one
-call of `machv_perf_sched_<F>`. That is option (a) of the design document:
-vector instructions already call into softvector, so the extra call costs
-little in comparison.
+(§4.2) are inlined. With the register model and the timing variables in
+locals (§6.5), a scalar instruction's model is a short sequence of `cmov`s.
+Functions with a batched section (or `$batch`) are emitted as one call of
+`machv_perf_sched_<F>` (option (a) of Appendix A.3): vector instructions
+already call into softvector, so the extra call costs little in comparison.
 
 The interpreter and DBT paths must produce identical timing. This is checked
 by running each program both ways (§8.3).
+
+### 6.5 Model state in locals
+
+**Problem.** Every instruction's timing depends on the timing of the
+previous one: it reads the timing variables (and register ready times) the
+previous instruction wrote. If these values go through memory, every
+instruction pays a store-to-load round trip on that dependency chain, and the
+host CPU cannot overlap consecutive guest instructions. A block function can
+be entered at any of its instructions (a switch on the PC), so every
+instruction start is a join point, and GCC cannot keep memory values in
+registers across it on its own. Measured on embench `crc32` (Vicuna2, every
+block compiled), dropping the stores of the timing variables made the
+translated code 6× faster. That experiment computes wrong timing and removes
+the dependency chain altogether, so it is an upper bound, but it showed that
+the chain through memory, not the arithmetic, dominates.
+
+**Design.** The JIT has a generic state cache, `gccjit::StateCache`
+(`include/jit/gccjit/state_cache.hpp`), owned by every `GCCJIT`. It gives
+every cached address a function-wide local (`value(addr)`).
+`perf::Emitter::load()`/`store()` access these locals instead of memory. The
+locals are SSA values for GCC, so they stay in registers across instruction
+boundaries.
+- **Entry.** The function's entry block (before the switch) loads every
+  cached address into its local.
+- **Exits.** Every exit (return, and the tail calls of other block functions)
+  goes through a block that writes all cached values back.
+- **Calls.** A call of a simulator function that may access cached state names
+  that memory (`perf::Touches{begin, size}`). The emitter ends the current
+  block, jumps to a write-back block for that range
+  (`StateCache::store_block()`), emits the call in a block of its own, jumps
+  to a reload block (`StateCache::load_block()`), and continues in a new
+  block. The generator passes, per call:
+  - model wrappers (`machv_perf_<model>_<method>`): the model object
+    (`&state.<model>, sizeof(state.<model>)`), which contains the fields that
+    `<Con>_addr()` exposes;
+  - `machv_perf_sched_<F>` (batched sections): the whole `perf::State`;
+  - dynamic trace values (`machv_perf_tv_<n>`): nothing, they read only the
+    CPU.
+
+  With `PERF_TRACE`, the trace call after each instruction syncs all of
+  `perf::State`.
+- **Finalize.** The set of cached addresses is only complete after the last
+  instruction of the function was translated (a later instruction may cache
+  an address that a call before it changes). The write-back and reload
+  blocks are therefore created empty, and `StateCache::finalize()`, called at
+  the end of `GCCJIT::finalize()`, adds their statements and terminates them.
+  The entry loads are added there as well (`StateCache::load_all()`).
+- **Entry block of an instruction.** With these blocks, the model code of an
+  instruction spans several blocks. The instruction hook returns the block in
+  which the instruction continues; `GCCJIT::prelude()` returns it to the
+  translation, and the first block stays the jump target (`head_of()` in
+  `postlude_*()`, `BlockInfo::block` vs. `exit_block`). Branch chaining
+  terminates `exit_block`.
+
+Without a performance model, nothing is cached: the write-back blocks in
+front of the exits are empty jumps.
+
+**Effect.** SIM MIPS with every block compiled (`-s -t 1`), Vicuna2, embench
+with 10 runs per program:
+
+| Program | Before | State in locals |
+|---|---|---|
+| `crc32` | 274–281 | 329–338 |
+| `nettle-aes` | 199 | 246–247 |
+| `picojpeg` | 179 | 220–234 |
+
+Cycle counts are unchanged: identical to the interpreter on all embench
+programs and riscv-tests, and the per-instruction timing traces of the 61
+ETISS-linked reference ELFs (embench and the vector patterns) are identical
+between JIT and interpreter, with and without `PERF_TRACE`.
+
+The remaining cost is dominated by calls that are left in every scalar
+instruction: `StaticBranchPredictModel` (`getPc`, `setPc_p`, `setPc_np`) and
+`VectorUnitSignals` (`getWbFreeSignal`, ...) have no inline hook, because
+their accessors are not a plain load/store (`getPc` selects between two
+values, `setWbFreeSignal` stores `time + 1`). A call clobbers the
+caller-saved registers, so the cached values around it are spilled to the
+stack. Giving these two models `_addr` hooks that are not exact, to measure
+the potential, made the translated code about 1.5× faster again (earlier
+measurement, 1 run per program: `crc32` 307 → 469, `picojpeg` 115 → 174
+SIM MIPS). A richer inline hook (e.g. an offset on stores, or a select) would
+make it exact (§10).
+
+**What did not help.** Rewriting the max-plus expressions at generation time
+(expanding each value into `max(atom + offset)` over the state it reads,
+dropping dominated terms, balanced `max` trees) keeps the values identical
+and makes a standalone loop of the model 3× faster with the state in
+registers. In the simulator it was slower: GCC reassociates `MAX_EXPR`
+chains linearly, so the flattened expressions became longer chains, also
+with `-fno-tree-reassoc`. The generator therefore still emits one value per
+node.
 
 ---
 
@@ -542,7 +639,7 @@ by running each program both ways (§8.3).
 | Build script | `scripts/tvbuild.sh --perf <model> [--perf-variant <v>] [--perf-trace] [--etiss-layout]` builds into `build-perf/` |
 | Hook | `include/perf/perf.hpp`: `MACHV_PERF_HOOK(<insn>)` in every handler generated by `scripts/gen-decoder.py`, empty without `MACHV_PERF` |
 | Instruction ids | `enum class InsnId` (prefix `i_`) in `include/decoder/instructions.hpp`, generated |
-| Emitter | `include/perf/emitter.hpp`, `src/perf/emitter.cpp`; JIT hook in `GCCJIT::prelude()` |
+| Emitter | `include/perf/emitter.hpp`, `src/perf/emitter.cpp`: `perf::Emitter`, `perf::arm_jit()` (uses the JIT's instruction hook and `gccjit::StateCache`) |
 | Helpers | `include/perf/timing.hpp`: `TimingBuffer`, `sext`, `sat_sub`, `complete` |
 | Output | At exit: estimated cycles (`State::cycles()`: maximum of all timing variables) and CPI |
 | Timing trace | With `PERF_TRACE`: the CSV file named by `MACHV_PERF_TRACE` gets the primary stages after each instruction, the same format as the ETISS estimator |
@@ -552,9 +649,9 @@ The performance model is optional: without `PERF_MODEL`, nothing of it is
 compiled in, and the default build and `build/` are unaffected.
 
 Generated scheduling functions are evaluated for every executed instruction.
-With the CV32E40P model on embench `aha-mont64`, the simulator runs at about
-158 MIPS (DBT) and 253 MIPS (interpreter), compared to 261 and 557 MIPS
-without the model.
+With the Vicuna2 model on embench `crc32` (10 runs, every block compiled for
+the DBT), the interpreter runs at about 230 MIPS (650 without the model) and
+translated code at about 330 MIPS (5000 without the model, see §6.5).
 
 ---
 
@@ -640,8 +737,13 @@ needed.
   batched section, and sections cannot be nested.
 - **JIT loops.** Functions with a section are called from translated code, not
   inlined. Emitting the loop as libgccjit blocks is possible if it becomes
-  important. `GCCJIT::prelude()` would then have to return the loop's exit
-  block, while the instruction's entry block stays the jump target.
+  important. The instruction hook already supports model code that spans
+  several blocks (§6.5).
+- **Models without inline hooks.** Connector models whose accessors are not a
+  plain load/store (`StaticBranchPredictModel`, `VectorUnitSignals`) are
+  called from translated code for every instruction, which is now the main
+  cost of the DBT path (§6.5). An inline hook beyond `<Con>_addr()` (store
+  with offset, select on a model field) would remove these calls.
 - **Applicability by usage.** Constraints apply by stage usage (`when`). There
   is no way to restrict a constraint to instruction groups directly.
 - **Same-instruction constraints and cycles.** A constraint `S >= T` must not
@@ -653,3 +755,82 @@ needed.
   buffers express.
 - **Other models.** Only CV32E40P and CV32E40X + Vicuna2 are ported. CVA6
   needs its cache and branch prediction models ported.
+
+---
+
+## Appendix A: Design of batched sections
+
+This appendix keeps the design rationale of batched sections (formerly
+`perf-batched-sections.md`). §2.1 is the reference for the syntax and the
+semantics (rules B1–B6), §5.3 and §6 for the implementation.
+
+### A.1 What `compact-schedule.py` did
+
+CorePerfDSL describes one pass per instruction. The scheduling model was
+therefore generated for a single batch, and `compact-schedule.py`
+(`~/projects/perf-est-v2/scripts/`) rewrote the generated C++ with regular
+expressions: it wrapped the `V[12]_Unpack … V[12]_Pack` section in a loop
+and patched the register getters, delays and back-pressure. The script
+depended on the exact text of the ETISS backend and on the names of stages,
+models and groups (`BATCH_COUNT`, `GROUP_BATCH_GETTERS`, …), and neither the
+language nor the meta-models could see its rewrites.
+
+| `compact-schedule.py` | Batch concept? | Now |
+|---|---|---|
+| Loop over the section `V[12]_Unpack_stg` … `V[12]_Pack_stg` | yes | `[batched: …]` pipeline attribute |
+| `BATCH_COUNT` per group (`getLmul()`, `getLoadStoreEmul()`, …) | yes | Count trace value, mapped per group |
+| `getVs1()` → `getVs1(batch_i)`, widening `batch_i / 2`, indexed `getIndexVs2` | yes | Trace values with `$batch` |
+| Narrowing: `setVd(batch_i / 2)` on odd batches only | yes | Trace values with `$batch` |
+| `getDelay(batch_i, n_batches)` of `PER_BATCH_DELAY_MODELS` | yes | `$batch` / `$nbatches` as trace values of the model |
+| Batch 0 starts after `V_DISP_stg`, batch *b* after unpack of *b − 1* | yes | B1, B2 |
+| Subpipe back-pressure only for batch 0 | partly | B3′ |
+| Operand ready + unpack delay | no | Existing syntax: `(Vs1 -> V2_Unpack_Fixed)` |
+| Dispatch offsets, queue freed early, X-interface offload | no | `Constraint`, `early-release` (§2.2, §2.3) |
+| `WAW_EXTRA_DELAY`, `claimWritePort` | no | Model logic, resource model with `schedule()` (§2.4) |
+| Group functions, deduplication | no | `machv_jit` deduplicates functions |
+
+### A.2 Design choices
+
+- **Count as a trace value.** The batch count is an ordinary trace value, so
+  groups that share a pipeline can have different counts. Helper functions
+  (`Vicuna2::lmul()` etc.) replace the getters of `VectorBatchHandModel`. A
+  count of 0 counts as 1, because Vicuna2 also runs one batch for `vl = 0`.
+- **Batch-dependent trace values instead of batch arguments.** Register-group
+  mapping and per-batch delays moved from the models and the script into the
+  description. The models got simpler: `getVs1(t)` returns the time of
+  register `t.vs1`, without batch logic. In ETISS, trace values are captured
+  once per instruction by monitors, so there a batch-dependent expression
+  would have to be a *derived* trace value evaluated by the estimator. Mach-V
+  evaluates all expressions in the estimator, so it has no such restriction.
+- **Order independence.** Batches behave like instructions inside the
+  section (B3), so scheduling functions stay independent of the instruction
+  order, which the approach relies on (Section III-A of the paper). The only
+  addition is a loop with a trip count known when the instruction executes.
+
+### A.3 JIT: alternatives
+
+- (a) **Chosen.** Emit a function with a section as a call of the generated
+  `machv_perf_sched_<F>`, which runs the loop in C++. Vector instructions are
+  already calls into softvector, so the extra call is cheap in comparison.
+- (b) Emit the loop as libgccjit blocks, if profiling shows a need. The
+  instruction's entry block must stay the jump target of the switch dispatch
+  on the PC; the instruction hook supports this (§6.5).
+
+### A.4 Expected deviation: `V1_Subpipe`
+
+Under B3 alone, batch *b > 0* of a V1 instruction would wait until batch
+*b − 1* has left the `V1_Subpipe` stage, which wraps the whole LSU pipeline
+and would serialize the batches. The script removed that constraint. The fork
+expresses this with rule B3′: a stage that contains a sub-pipeline applies
+back-pressure only to batch 0, and later batches get their back-pressure from
+its first sub-stage, as for `V2_ALU_BUF_OP_stg`.
+
+### A.5 Open questions
+
+- Is the count of 1 for `vl = 0` right for every group, e.g. stores?
+- Should a batch be able to enter the first stage before the previous batch
+  has completed it? That would need a capacity on the first stage; under B3,
+  cross-batch constraints use eq. 14, so `capacity` should cover it.
+- Is `$batch`-dependent mapping enough for all groups (`vrgather`, slides,
+  `vcompress`), or does any of them need a per-batch count, i.e. a section
+  within a section? Nesting is excluded for now.

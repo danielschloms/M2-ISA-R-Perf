@@ -11,9 +11,9 @@ reduced to the `machv_jit` backend).
 The generated code contains the max-plus scheduling functions as C++ (Mach-V
 interpreter) and as libgccjit emitters (Mach-V DBT). The trace value syntax and
 the interface of external models are described in
-`m2isar_perf/backends/machv_jit/MachvJitGenerator.py`, the language extensions
-(batched pipelines, `early-release`, `Constraint`) in Mach-V's
-`doc/perf-batched-sections.md`.
+`m2isar_perf/backends/machv_jit/MachvJitGenerator.py`. All changes against
+upstream, including the language extensions (batched pipelines,
+`early-release`, `Constraint`), are described in [CHANGES.md](CHANGES.md).
 
 ## Setup
 
