@@ -56,9 +56,11 @@ in namespace perf, e.g. of the model headers). An expression without $reg,
 $csr, $batch, $nbatches and cpu is static: it is evaluated at translation time
 and becomes a constant in translated code.
 
-External models are plain C++ classes (see processor-models/models). A
-model `link` "models/<ns>/<Class>.hpp" refers to class perf::<ns>::<Class>,
-constructed without arguments. All methods receive the model's trace values as
+External models are plain C++ classes (see Mach-V's processor-models). A
+model `link` "<ns>/.../<Class>.hpp" (relative to the model include directory)
+refers to class perf::<ns>::<Class>, constructed without arguments: <ns> is the
+first directory of the link, e.g. "common/StandardRegisterModel.hpp" or
+"cv32e40p/external_models/DividerModel.hpp". All methods receive the model's trace values as
 a struct (fields named after the trace values, unmapped ones are 0):
   connector model: auto get<Con>(T const &t) -> uint64_t
                    auto set<Con>(T const &t, uint64_t time) -> void
@@ -165,7 +167,8 @@ class Model:
         self.link = ext_model.link
         self.trace_values = list(ext_model.getAllTraceValues())
         parts = pathlib.PurePosixPath(self.link)
-        self.cpp_class = f"perf::{parts.parent.name}::{parts.stem}"
+        # perf::<first directory>::<file name>
+        self.cpp_class = f"perf::{parts.parts[0]}::{parts.stem}"
         self.trace_struct = f"{self.name}_Trace"
         # Used methods: name -> "get" | "set" | "complete"
         self.methods = OrderedDict()

@@ -225,7 +225,7 @@ e.g. a write port shared by two pipelines that can be busy in a given cycle:
 
 ```
 Resource { V2_Pack (vregWritePort), V1_Pack_Write (vregWritePort) }
-ResourceModel vregWritePort ( link: "models/Vicuna2/VectorWritePort.hpp" trace: {vdSkip} )
+ResourceModel vregWritePort ( link: "cv32e40x_vicuna2/external_models/VectorWritePort.hpp" trace: {vdSkip} )
 ```
 
 ### 2.5 What the additions replace
@@ -299,9 +299,12 @@ macro arguments are stringized, e.g. `#define STR(...) STR_(__VA_ARGS__)`.
 ### 4.1 Linking
 
 A model's `link` is a header path relative to the model include directory
-(Mach-V: the directory of the description, `processor-models`). By
-convention, `link: "models/<ns>/<Class>.hpp"` refers to the class
-`perf::<ns>::<Class>`, which is default constructed. The generated header
+(Mach-V: `processor-models`, the parent of the description's directory). By
+convention, `link: "<ns>/.../<Class>.hpp"` refers to the class
+`perf::<ns>::<Class>`, which is default constructed: `<ns>` is the first
+directory of the link, i.e. the model directory (`common`, `cv32e40p`,
+`cv32e40x_vicuna2`), e.g. `cv32e40p/external_models/DividerModel.hpp` ->
+`perf::cv32e40p::DividerModel`. The generated header
 includes all model headers and holds one instance of each model in
 `perf::State`.
 
@@ -659,10 +662,14 @@ translated code at about 330 MIPS (5000 without the model, see §6.5).
 
 ### 8.1 Mach-V descriptions (`processor-models/`)
 
+One directory per model, with its descriptions and its C++ models in
+`external_models/`; models shared by several are in `common/`. In Mach-V,
+`processor-models` may be a symlink (the calibration workspace keeps them).
+
 | Description | Contents |
 |---|---|
-| `CV32E40P.corePerfDsl` | Port of the CV32E40P description (models: `StandardRegisterModel`, `StaticBranchPredictModel`, dividers) |
-| `CV32E40X_Vicuna2.corePerfDsl` + `Vicuna2_Pipeline.corePerfDsl`, `Vicuna2_uAMapping.corePerfDsl` | Port of the calibrated CV32E40X + Vicuna2 description, VLEN of the Mach-V build |
+| `cv32e40p/CV32E40P.corePerfDsl` | Port of the CV32E40P description (models: `common/StandardRegisterModel`, `common/StaticBranchPredictModel`, `cv32e40p/external_models/Divider*`) |
+| `cv32e40x_vicuna2/CV32E40X_Vicuna2.corePerfDsl` + `Vicuna2_Pipeline.corePerfDsl`, `Vicuna2_uAMapping.corePerfDsl` | Port of the calibrated CV32E40X + Vicuna2 description, VLEN of the Mach-V build (also uses the CV32E40P dividers) |
 
 The ETISS originals are kept in the calibration workspace
 (`~/projects/perf-est-v2/etiss-pe/code_gen/descriptions/core_perf_dsl`).
@@ -685,7 +692,7 @@ Changes against the ETISS description:
     one connector plus the trace value `vdRegs`.
   - `VectorWritePort` implements the shared write port with `schedule()`.
 - **Trace values computed by ETISS macros** (unaligned element addresses,
-  inactive mask bits) are C++ functions in `models/Vicuna2/TraceValues.hpp`.
+  inactive mask bits) are C++ functions in `cv32e40x_vicuna2/external_models/TraceValues.hpp`.
 
 ### 8.3 Validation
 
