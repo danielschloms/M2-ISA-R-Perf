@@ -210,13 +210,14 @@ class Dictionary():
         vuAction.virtualAlias = virAlias_
         self.__addInstance(vuAction, "Microaction")        
         
-    def addStage(self, name_, paths_, capacity_, hasOutputBuffer_, earlyRelease_=0):
+    def addStage(self, name_, paths_, capacity_, hasOutputBuffer_, earlyRelease_=0, outOfOrder_=False):
         stage = StructuralModel.Stage()
         stage.name = name_
         stage.paths = paths_
         stage.capacity = capacity_
         stage.hasOutputBuffer = hasOutputBuffer_
         stage.earlyRelease = earlyRelease_
+        stage.outOfOrder = outOfOrder_
         self.__addInstance(stage, "Stage")
 
     def addPipeline(self, name_, components_, isParallel_, blockPipelines_, batchCount_=None):

@@ -270,6 +270,7 @@ class Stage(FrozenBase):
         self.capacity = 0
         self.hasOutputBuffer = False
         self.earlyRelease = 0 # Cycles before its completion, at which the stage releases its predecessor
+        self.outOfOrder = False # No in-order guard: instructions may leave the stage out of program order
         
         super().__init__()
 

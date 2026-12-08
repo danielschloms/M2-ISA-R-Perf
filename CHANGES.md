@@ -159,7 +159,8 @@ executes.
 ```antlr
 stage_attr : 'capacity' ':' capacity=INT
            | 'output-buffer'
-           | 'early-release' ':' release=INT ;
+           | 'early-release' ':' release=INT
+           | 'out-of-order' ;
 ```
 
 `Stage S [early-release: k] (...)` releases its predecessor *k* cycles before
@@ -171,6 +172,27 @@ to unpack:
 ```
 Stage { V_DISP_stg [early-release: 2] (uA_V_DISP_Dispatch, ...) }
 ```
+
+`Stage S [capacity: n, out-of-order] (...)` drops the in-order guard
+(`t_S^i ≥ t_S^{i−1}`, eq. 22) of a stage with capacity > 1, so instructions
+(batches) may leave it out of program order; the back-pressure of its capacity
+stays. Example: the Coral NPU backend writes micro-op results into its ROB out
+of order:
+
+```
+Stage { V_WB_stg [capacity: 32, out-of-order] (uA_V_WB, ...) }
+```
+
+The back-pressure still follows push order: an entry waits for the instruction
+(batch) pushed *n* entries before it, not for the entry that leaves the stage
+first. With entries leaving out of order, that can be a slow older entry while
+faster ones have already left. On the Coral NPU, capacity 4 held a `vsrl.vi`
+micro-op until an older `vl1r.v` wrote the ROB, which the RTL doesn't do. The
+model therefore gives `V_WB_stg` a capacity that never binds and models the
+16-entry ROB in a connector model (`VRobHead`). A correct out-of-order buffer
+would wait for the earliest of the *n* exit times still in the stage: the
+"issue buffer" of [Sch26] §5.2.2, a buffer whose minimum can be read and
+replaced instead of a FIFO (§10).
 
 ### 2.3 Constraints
 
@@ -760,8 +782,59 @@ needed.
   the executed instruction stream are not modelled. Examples: wrong-path
   fetches, and out-of-order completion beyond what capacities and output
   buffers express.
+- **Skipped stages in a sequence.** If a pipeline is `A -> B -> C` and an
+  instruction uses `A` and `C` but not `B`, the instruction's `C` no longer
+  waits for its `A`. On the Coral NPU, a zero-delay compare marker between
+  `V_ALU_stg` and `V_ALU2_stg` made every other ALU op skip the ALU latency
+  (total ASD 946 → 7653). Workaround: put marker stages in a parallel branch
+  (`V_ALU_p | V_CMP_stg | ...`). Fix: chain over unused stages, or reject such
+  a mapping.
+- **Out-of-order back-pressure.** See §2.2: an `out-of-order` stage applies
+  its capacity in push order.
 - **Other models.** Only CV32E40P and CV32E40X + Vicuna2 are ported. CVA6
   needs its cache and branch prediction models ported.
+
+### 10.1 Out-of-order cores: findings of [Sch26]
+
+[Sch26] tried to model an out-of-order core (SoomRV) and a textbook
+out-of-order core with CorePerfDSL and the ETISS estimator. Its findings that
+apply here:
+
+- **The per-instruction algebraic functions can't see later instructions.**
+  An instruction's times depend only on earlier instructions. When a later
+  instruction takes a unit first (out-of-order issue from a shared issue
+  buffer), the earlier one's times are wrong. Reported limits: no overtaking
+  on a single path, no shared resources between microactions, no dynamic
+  choice of the unit, no issue buffers.
+- **Speculative estimation** (its §5.2) keeps the algebraic functions and
+  removes the in-order guard (eq. 22) in the out-of-order section. It defines
+  three parts:
+  - in-order buffers (what the generator already does);
+  - an issue buffer whose exit an external scheduler decides, with a
+    min-replace buffer instead of a FIFO;
+  - "pass-through" stages that keep no state between instructions.
+
+  `out-of-order` (§2.2) is the guard removal without the issue buffer. The
+  thesis shows where this goes wrong: an older instruction blocked by a
+  younger one (two divisions on a blocking divider) gets too early a time,
+  which nothing corrects later. External models that track state (register
+  model) see the same wrong order.
+- **List scheduling** (its §5.3) builds a dependency graph of stages and
+  resources per instruction and schedules it cycle by cycle, with priority by
+  operand readiness. It handles overtaking but is much slower, and works
+  against the DBT path (§6), so it isn't pursued here.
+- **Error metric.** Its "average absolute cycle error per instruction" is the
+  ASD per instruction of the regression (`scripts/calib/regress.py`).
+
+What this means for the cores modelled here: in the Coral NPU RVV backend,
+every reservation station issues in order (FIFOs) and the units only overlap
+as parallel pipelines. The per-instruction functions plus connector models
+for the shared parts (16-entry ROB, retire width, head-of-ROB gate:
+`VRobHead`) are enough for it. A core with a shared out-of-order issue buffer
+would need the issue buffer of §5.2.2 or list scheduling.
+
+[Sch26]: H. Schnirzer, *Extending a Fast Performance Estimation Approach for
+Out-of-order Processors*, diploma thesis, TU Wien, March 2026.
 
 ---
 

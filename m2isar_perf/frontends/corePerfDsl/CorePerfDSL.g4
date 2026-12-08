@@ -120,7 +120,9 @@ stage : name=ID // Stage name
 stage_attr : 'capacity' ':' capacity=INT
 	   | 'output-buffer'
 	   // The stage releases its predecessor this many cycles before it completes
-	   | 'early-release' ':' release=INT ;
+	   | 'early-release' ':' release=INT
+	   // Instructions may leave the stage out of program order (no in-order guard)
+	   | 'out-of-order' ;
 
 //////////////////////////// CONSTRAINT ////////////////////////////
 // Additional timing constraint on the completion of a stage. Applies to an

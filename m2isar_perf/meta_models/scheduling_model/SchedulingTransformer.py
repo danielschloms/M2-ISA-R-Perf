@@ -150,8 +150,8 @@ class SchedulingTransformer:
                     region.firstStageNode = curStageNode
 
                 # If stage can hold multiple instructions (capacity > 1), set in-order guards
-                # (Ref. "Flexible Generation" paper, eq.: 22)
-                if curStage.capacity > 1:
+                # (Ref. "Flexible Generation" paper, eq.: 22), unless the stage is out-of-order
+                if curStage.capacity > 1 and not curStage.outOfOrder:
                     curStageNode.createStaticInEdge(curStage.name, 1)
                     
                 # Put back-pressure from this stage on previous node
