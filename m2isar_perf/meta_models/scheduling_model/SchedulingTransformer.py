@@ -109,11 +109,7 @@ class SchedulingTransformer:
             node.setDelay(-stage_.earlyRelease)
             node.batchRegion = prevNode_.batchRegion
             node.connectNode(prevNode_)
-        edge = node.createStaticInEdge(stage_.name, depth_)
-        # Inside a batched section, a stage that wraps a sub-pipeline only
-        # holds back the first batch: later batches pipeline through its sub-stages
-        if prevNode_.batchRegion is not None and stage_.hasSubPipelines():
-            edge.firstBatchOnly = True
+        node.createStaticInEdge(stage_.name, depth_)
                     
                 
     def __createStageNodes(self, schedFunc_, instr_, initStages_, root_):
@@ -150,8 +146,8 @@ class SchedulingTransformer:
                     region.firstStageNode = curStageNode
 
                 # If stage can hold multiple instructions (capacity > 1), set in-order guards
-                # (Ref. "Flexible Generation" paper, eq.: 22), unless the stage is out-of-order
-                if curStage.capacity > 1 and not curStage.outOfOrder:
+                # (Ref. "Flexible Generation" paper, eq.: 22)
+                if curStage.capacity > 1:
                     curStageNode.createStaticInEdge(curStage.name, 1)
                     
                 # Put back-pressure from this stage on previous node

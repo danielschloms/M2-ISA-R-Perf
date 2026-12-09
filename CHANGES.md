@@ -116,7 +116,7 @@ A pipeline can now have several attributes; upstream allowed only one.
 ```
 TraceValue {nBatches}
 
-Pipeline V1 [batched: nBatches] (V1_Unpack_stg -> V1_Subpipe -> V1_Pack_stg)
+Pipeline V1 [batched: nBatches] (V1_Unpack_stg -> V1_LSU -> V1_Pack_stg)
 Pipeline V2 [batched: nBatches] (V2_Unpack_stg -> V2_Subpipe -> V2_Pack_stg)
 Pipeline Vector_Parallel_Unit_pipeline (V1 | V2)
 
@@ -145,7 +145,6 @@ stage nodes) exists once per batch, nodes outside *P* exist once.
 | B1 Entry of batch 0 | As without batches: the resources of *s₁* follow the stage before *P* (paper eq. 8/17). |
 | B2 Entry of batch *b > 0* | The entry nodes of *s₁* start where batch *b − 1* completed *s₁*: `t_r^{i,b} ≥ t_{s₁}^{i,b−1} + d_r^{i,b}`. |
 | B3 Batches act like instructions inside *P* | Cross-instruction constraints on a stage of *P* (eq. 10, 14–16, 20, 22) refer to batch *b − 1* of the same instruction, and for *b = 0* to the last batch of the previous instruction. The timing variables of *P* are written at the end of each batch. |
-| B3′ Wrapper stages | Back-pressure from a stage that contains a sub-pipeline (e.g. `V1_Subpipe`, which wraps the LSU pipeline) applies only to batch 0. Later batches pipeline through its sub-stages; their back-pressure comes from the first sub-stage (eq. 15). |
 | B4 Exit | Stages after *P* and the end of the instruction follow the last batch. |
 | B5 Models | In-connectors are read, out-connectors written and resource delays evaluated once per batch, in batch order, with the trace values of that batch (§3). |
 | B6 Back-pressure into *P* | The stage before *P* sees the timing variable of *s₁*, i.e. the last batch of the previous instruction. |
@@ -159,8 +158,7 @@ executes.
 ```antlr
 stage_attr : 'capacity' ':' capacity=INT
            | 'output-buffer'
-           | 'early-release' ':' release=INT
-           | 'out-of-order' ;
+           | 'early-release' ':' release=INT ;
 ```
 
 `Stage S [early-release: k] (...)` releases its predecessor *k* cycles before
@@ -173,26 +171,28 @@ to unpack:
 Stage { V_DISP_stg [early-release: 2] (uA_V_DISP_Dispatch, ...) }
 ```
 
-`Stage S [capacity: n, out-of-order] (...)` drops the in-order guard
-(`t_S^i ≥ t_S^{i−1}`, eq. 22) of a stage with capacity > 1, so instructions
-(batches) may leave it out of program order; the back-pressure of its capacity
-stays. Example: the Coral NPU backend writes micro-op results into its ROB out
-of order:
+**Out-of-order completion without a new attribute.** A unit that finishes out
+of program order needs no extra language: a stage with sub-pipelines (the
+paper's wrapper stage) keeps their stages apart, and a resource's out-connector
+is written at the resource node, before the stage's in-order guard (eq. 22).
+The Coral NPU RVV ROB (16 micro-op entries, written by the units in any order,
+freed in order at retire):
 
 ```
-Stage { V_WB_stg [capacity: 32, out-of-order] (uA_V_WB, ...) }
+Stage { V_RT_stg [capacity: 16] (uA_V_WB, ..., uA_V_RT, uA_V_RT_S) }
+Pipeline V_exec (V_units -> V_RT_stg)
+Stage V_ROB [capacity: 16, output-buffer] (V_exec)
+Pipeline V_uops [batched: nBatches] (V_DP_stg -> V_ROB)
 ```
 
-The back-pressure still follows push order: an entry waits for the instruction
-(batch) pushed *n* entries before it, not for the entry that leaves the stage
-first. With entries leaving out of order, that can be a slow older entry while
-faster ones have already left. On the Coral NPU, capacity 4 held a `vsrl.vi`
-micro-op until an older `vl1r.v` wrote the ROB, which the RTL doesn't do. The
-model therefore gives `V_WB_stg` a capacity that never binds and models the
-16-entry ROB in a connector model (`VRobHead`). A correct out-of-order buffer
-would wait for the earliest of the *n* exit times still in the stage: the
-"issue buffer" of [Sch26] §5.2.2, a buffer whose minimum can be read and
-replaced instead of a FIFO (§10).
+`uA_V_WB (V_WB -> Vd)` writes the register at the unit's end + 1 in any order;
+`V_RT_stg` retires in order; the capacity of `V_ROB` holds `V_DP_stg` back
+until the micro-op 16 before has retired. What the wrapper can't express stays
+in a connector model (`VRobHead`): retire width (4 micro-ops per cycle needs a
+delay-1 stage after the retire point, which would also delay what follows the
+wrapper), and an entry held past the retire (stores, + 2). An earlier version
+of the fork had an `out-of-order` stage attribute (no guard) instead; it
+applied its capacity in push order, so it couldn't model the ROB itself.
 
 ### 2.3 Constraints
 
@@ -262,7 +262,7 @@ description:
 | Narrowing: write `vd[batch / 2]` on odd batches | `vd = "... + $batch / 2"`, `vdSkip = "$batch % 2 == 0"` |
 | Per-batch delays `getDelay(batch, n)` | Trace values `batch = "$batch"`, `nb = "$nbatches"` |
 | First batch after dispatch, batch *b* after unpack of *b − 1* | B1/B2 |
-| Subpipe back-pressure only for batch 0 | B3′ |
+| Subpipe back-pressure only for batch 0 | LSU stages directly in the section (no wrapper stage, A.4) |
 | Operand ready + unpack delay | Existing syntax: `({Vs1, Vs2} -> V2_Unpack_Fixed)` |
 | Queue slot freed 2 cycles before dispatch | `early-release: 2` |
 | `V_ID` after scalar ID, `WbFree − 1`; dispatch `+1`, `+2`, `+3` | `Constraint` |
@@ -402,7 +402,6 @@ connector terms have a model.
 | `BatchRegion` (new) | Nodes of a section within a scheduling function: `pipelineName`, `countTraceValue`, `firstStageNode` |
 | `SchedulingFunction` | `getBatchRegion()`, `getAllBatchRegions()` |
 | `Node` | `batchRegion`, `batchEntry`; `delay` may be negative (saturating subtraction) |
-| `StaticEdge` | `firstBatchOnly` |
 
 ### 5.3 SchedulingTransformer
 
@@ -414,8 +413,6 @@ connector terms have a model.
 - **Back-pressure** is created by `__backPressure()`:
   - With `early-release`, the edge to the stage's timing variable goes
     through an extra node with delay `−k`.
-  - Inside a section, the edge from a stage with sub-pipelines is marked
-    `firstBatchOnly` (B3′).
 - **Constraints.** After the stage nodes of an instruction exist,
   `__applyConstraints()` adds each applicable constraint as an extra input of
   the target stage node:
@@ -789,8 +786,6 @@ needed.
   (total ASD 946 → 7653). Workaround: put marker stages in a parallel branch
   (`V_ALU_p | V_CMP_stg | ...`). Fix: chain over unused stages, or reject such
   a mapping.
-- **Out-of-order back-pressure.** See §2.2: an `out-of-order` stage applies
-  its capacity in push order.
 - **Other models.** Only CV32E40P and CV32E40X + Vicuna2 are ported. CVA6
   needs its cache and branch prediction models ported.
 
@@ -814,8 +809,8 @@ apply here:
     min-replace buffer instead of a FIFO;
   - "pass-through" stages that keep no state between instructions.
 
-  `out-of-order` (§2.2) is the guard removal without the issue buffer. The
-  thesis shows where this goes wrong: an older instruction blocked by a
+  Removing the guard without the issue buffer goes wrong, as the thesis
+  shows: an older instruction blocked by a
   younger one (two divisions on a blocking divider) gets too early a time,
   which nothing corrects later. External models that track state (register
   model) see the same wrong order.
@@ -828,9 +823,9 @@ apply here:
 
 What this means for the cores modelled here: in the Coral NPU RVV backend,
 every reservation station issues in order (FIFOs) and the units only overlap
-as parallel pipelines. The per-instruction functions plus connector models
-for the shared parts (16-entry ROB, retire width, head-of-ROB gate:
-`VRobHead`) are enough for it. A core with a shared out-of-order issue buffer
+as parallel pipelines. The per-instruction functions, the 16-entry ROB as a
+wrapper stage (§2.2) and connector models for the rest (retire width, store
+entries, head-of-ROB gate: `VRobHead`) are enough for it. A core with a shared out-of-order issue buffer
 would need the issue buffer of §5.2.2 or list scheduling.
 
 [Sch26]: H. Schnirzer, *Extending a Fast Performance Estimation Approach for
@@ -863,7 +858,7 @@ language nor the meta-models could see its rewrites.
 | Narrowing: `setVd(batch_i / 2)` on odd batches only | yes | Trace values with `$batch` |
 | `getDelay(batch_i, n_batches)` of `PER_BATCH_DELAY_MODELS` | yes | `$batch` / `$nbatches` as trace values of the model |
 | Batch 0 starts after `V_DISP_stg`, batch *b* after unpack of *b − 1* | yes | B1, B2 |
-| Subpipe back-pressure only for batch 0 | partly | B3′ |
+| Subpipe back-pressure only for batch 0 | partly | Not needed (A.4) |
 | Operand ready + unpack delay | no | Existing syntax: `(Vs1 -> V2_Unpack_Fixed)` |
 | Dispatch offsets, queue freed early, X-interface offload | no | `Constraint`, `early-release` (§2.2, §2.3) |
 | `WAW_EXTRA_DELAY`, `claimWritePort` | no | Model logic, resource model with `schedule()` (§2.4) |
@@ -896,14 +891,17 @@ language nor the meta-models could see its rewrites.
   instruction's entry block must stay the jump target of the switch dispatch
   on the PC; the instruction hook supports this (§6.5).
 
-### A.4 Expected deviation: `V1_Subpipe`
+### A.4 Wrapper stages in a section: `V1_Subpipe`
 
-Under B3 alone, batch *b > 0* of a V1 instruction would wait until batch
-*b − 1* has left the `V1_Subpipe` stage, which wraps the whole LSU pipeline
-and would serialize the batches. The script removed that constraint. The fork
-expresses this with rule B3′: a stage that contains a sub-pipeline applies
-back-pressure only to batch 0, and later batches get their back-pressure from
-its first sub-stage, as for `V2_ALU_BUF_OP_stg`.
+Under B3, batch *b > 0* of a V1 instruction waited until batch *b − 1* had
+left the `V1_Subpipe` stage, which wrapped the whole LSU pipeline (capacity 1),
+and the batches ran one after another. The script removed that constraint, and
+the fork first did the same with a rule B3′ (a wrapper stage holds back only
+batch 0). The Vicuna2 description now puts the LSU pipeline directly into the
+section (`V1_Unpack_stg -> V1_LSU -> V1_Pack_stg`), with identical results
+(regression and nn-tflm), and B3′ is gone. A wrapper stage in a section now
+follows B3 like any stage: its capacity counts batches. The Coral NPU uses this
+for its 16-entry ROB (§2.2).
 
 ### A.5 Open questions
 

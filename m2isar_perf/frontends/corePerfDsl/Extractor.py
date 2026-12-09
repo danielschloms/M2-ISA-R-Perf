@@ -216,7 +216,6 @@ class Extractor(CorePerfDSLVisitor):
             capacity = 1
             hasOutputBuffer = False
             earlyRelease = 0
-            outOfOrder = False
             if ctx.attributes:
                 for attr_i in ctx.attributes:
                     if attr_i.capacity:
@@ -225,11 +224,9 @@ class Extractor(CorePerfDSLVisitor):
                         earlyRelease = int(attr_i.release.text)
                     if attr_i.getText() == "output-buffer":
                         hasOutputBuffer = True
-                    if attr_i.getText() == "out-of-order":
-                        outOfOrder = True
 
             pathRefs = [self.visit(p) for p in ctx.paths] # microaction or pipeline refs
-            self.dictionary.addStage(ctx.name.text, pathRefs, capacity, hasOutputBuffer, earlyRelease, outOfOrder)
+            self.dictionary.addStage(ctx.name.text, pathRefs, capacity, hasOutputBuffer, earlyRelease)
 
     def visitMicroactionMapping(self, ctx):
         if self.level.isLevel("STAGES_AND_MICROACTION_MAPPING"):

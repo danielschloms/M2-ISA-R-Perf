@@ -367,8 +367,6 @@ class FunctionGen:
             for edge in node.getAllInEdges():
                 if isinstance(edge, StaticEdge):
                     value = self.gen.read_tvar(edge.getTimingVariable(), edge.depth)
-                    if inside and edge.firstBatchOnly:
-                        value = f"(b == 0 ? {value} : uint64_t{{0}})"
                     inputs.append(value)
                 else:
                     model = self.gen.models[edge.getConnectorModel().name]

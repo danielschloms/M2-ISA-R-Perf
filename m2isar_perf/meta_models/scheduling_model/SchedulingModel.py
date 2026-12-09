@@ -421,10 +421,6 @@ class StaticEdge(Edge):
 
     def __init__(self, depth_:int=1):
         self.depth = depth_
-        # Inside a batch region: only applies to the first batch (back-pressure
-        # of a stage that wraps a sub-pipeline)
-        self.firstBatchOnly = False
-
         # Referenced instances
         self.timingVariable:Optional[TimingVariable] = None
         
