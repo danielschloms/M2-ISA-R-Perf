@@ -27,7 +27,7 @@ Contents:
 6. [The `machv_jit` backend](#6-the-machv_jit-backend)
 7. [Integration into Mach-V](#7-integration-into-mach-v)
 8. [Processor models and validation](#8-processor-models-and-validation)
-9. [Removed parts of upstream](#9-removed-parts-of-upstream)
+9. [Upstream backends and `etiss_new`](#9-upstream-backends-and-etiss_new)
 10. [Limitations and open points](#10-limitations-and-open-points)
 11. [Appendix A: Design of batched sections](#appendix-a-design-of-batched-sections)
 
@@ -75,7 +75,8 @@ Summary of the changes:
 | Meta-models | Constraints, early release, batch regions, signed node delays, first-batch-only edges (§5) |
 | Semantics | Topological evaluation order, one getter call per function (per batch), deferred writes (§6.2) |
 | Backend | `machv_jit` with interpreter and libgccjit code paths (§6) |
-| Removed | ETISS backends, viewers, printers, monitor extractor (§9) |
+| Backend | `etiss_new`: the `machv_jit` scheduling functions in ETISS/SoftwareEvalLib, identical estimates (§9) |
+| Restored | Upstream ETISS backends, viewers, monitor extractor, behind `-c`/`-m`/`-i`; they don't support the additions (§9) |
 
 ---
 
@@ -738,22 +739,47 @@ for the RTL.
 
 ---
 
-## 9. Removed parts of upstream
+## 9. Upstream backends and `etiss_new`
 
-The fork only keeps the frontend, the meta-models and `machv_jit`:
+Without a backend flag, `run.py` runs `machv_jit` (as before). The upstream
+backends are back, unchanged, behind flags (they need `mako` and `graphviz`):
 
-| Removed | Upstream purpose |
-|---|---|
-| `backends/estimator_generator`, `backends/estimator_gen`, `backends/metaMathModel` | ETISS performance estimator code (current and legacy) |
-| `backends/monitor_extractor` | Monitor description for ETISS trace channels |
-| `backends/structure_viewer`, `backends/schedule_viewer`, `backends/graph_printer` | Documentation/graph output |
-| `backends/common` | Directory helpers of the above |
-| `CorePerfDSLListener.py` | Unused generated listener |
+| Flag | Backend | Upstream purpose |
+|---|---|---|
+| `-c` | `backends/estimator_generator` (+ `estimator_gen`, `metaMathModel`, `common`) | ETISS performance estimator code |
+| `-m` | `backends/monitor_extractor` | Monitor description for ETISS trace channels (input of M2-ISA-R `trace_gen`) |
+| `-i` | `backends/schedule_viewer` (+ `structure_viewer`, `graph_printer`) | Documentation/graph output |
 
-`run.py` therefore only accepts the description, `-o`, `-d`, `--variant` and
-`--instr_dict`. The requirements are `antlr4-python3-runtime==4.9.3`, plus
-`antlr4-tools` to regenerate the parser; `mako` and `graphviz` are no longer
-needed.
+They implement none of §2/§3 (no batch loop, no constraint or early-release
+nodes, trace values are buffered per block instead of evaluated on the state
+before the instruction), so they don't compile for the current descriptions.
+
+`--etiss_new` (`backends/etiss_new`) brings the current semantics to ETISS:
+
+- The scheduling functions are `FunctionGen.gen_sched()` of `machv_jit`, the
+  same text as Mach-V's interpreter functions, with the same model headers.
+- A SoftwareEvalLib monitor variant inserts a call of
+  `etissnew_<V>_on(cpu, fn, insn, pc)` before every instruction of a
+  translated block. `fn` is decoded at translation time from the instruction
+  word with the `(mask, match)` table of `--instr_dict` (all decoder entries,
+  most specific mask first), so ETISS instruction names don't matter.
+- An adapter `CPU` exposes the ETISS architecture struct (`--etiss_arch`) as
+  `registers`, `csrs` and `v_registers`; models that take the CPU are templates
+  on its type. `VLEN` (`--vlen`) is checked against `vlenb` at the start.
+- The backend variant is a stub for the factories; `getCycleCount()` prints
+  `[Perf] Estimated cycles`. `MACHV_PERF_TRACE` writes the Mach-V timing trace.
+- `--etiss_deploy <SoftwareEvalLib>` runs SoftwareEvalLib's deploy scripts
+  (which update the factories), then writes the variant CMakeLists (model
+  source compiled as C++23 with the Mach-V and model include directories) and
+  the model headers.
+
+Validation (workspace `etiss_comparison/compare_machv.sh`): cycles and the
+binary timing trace equal Mach-V's for every simple pattern, Embench and
+nn-tflm program. Programs whose instruction stream differs on ETISS (functional
+errors of the ETISS vector implementation) differ from the first diverging PC
+on, with identical records before it.
+
+`CorePerfDSLListener.py` (unused generated listener) stays removed.
 
 ---
 

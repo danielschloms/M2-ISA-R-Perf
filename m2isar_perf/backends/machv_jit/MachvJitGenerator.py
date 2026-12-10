@@ -663,40 +663,7 @@ class MachvJitGenerator:
             f'inline constexpr char const *variant_name = "{variant.name}";',
             "",
         ]
-        for model in self.models.values():
-            fields = " ".join(f"uint64_t {tv};" for tv in model.trace_values)
-            out.append(f"struct {model.trace_struct} {{ {fields} }};")
-        out += ["", "struct State {"]
-        for tvar in variant.getAllTimingVariables():
-            if tvar.hasMultiElements():
-                out.append(f"  TimingBuffer<{tvar.getNumElements()}> {tvar.name};")
-            else:
-                out.append(f"  uint64_t {tvar.name} = 0;")
-        for model in self.models.values():
-            out.append(f"  {model.cpp_class} {model.name};")
-        out.append("")
-
-        def current(tvar):
-            return f"{tvar.name}.v[0]" if tvar.hasMultiElements() else tvar.name
-
-        reads = [current(t) for t in variant.getAllTimingVariables()]
-        out.append("  // Completion time of the last stage that finished")
-        out.append(f"  [[nodiscard]] auto cycles() const -> uint64_t {{ return std::max<uint64_t>({{{', '.join(reads)}}}); }}")
-        out.append("")
-        out.append("  // Timing trace: the primary stages after each instruction and its PC")
-        out.append("  // (decimal, so that every field parses as an integer) (CSV)")
-        out.append(f'  static constexpr char const *trace_header = "{",".join([t.name for t in traced] + ["PC"])}";')
-        out.append("  auto trace_row(std::FILE *file, uint64_t pc) const -> void {")
-        out.append(f'    std::println(file, "{",".join("{}" for _ in range(len(traced) + 1))}", {", ".join([current(t) for t in traced] + ["pc"])});')
-        out.append("  }")
-        out.append("#ifdef MACHV_PERF_TRACE")
-        out.append("  // Binary timing trace (perf/trace_format.hpp): the same stages")
-        out.append(f"  static constexpr size_t trace_count = {len(traced)};")
-        out.append(f'  static constexpr std::array<char const *, trace_count> trace_names{{{", ".join(f'"{t.name}"' for t in traced)}}};')
-        out.append("  [[nodiscard]] auto trace_values() const -> std::array<uint64_t, trace_count> {")
-        out.append(f"    return {{{', '.join(current(t) for t in traced)}}};")
-        out.append("  }")
-        out.append("#endif")
+        out += self.gen_state(variant, traced)
         out += [
             "};",
             "",
@@ -794,6 +761,45 @@ class MachvJitGenerator:
             "",
         ]
         return "\n".join(out)
+
+    def gen_state(self, variant, traced):
+        """Lines of the trace structs and struct State (without the closing "};")."""
+        out = []
+        for model in self.models.values():
+            fields = " ".join(f"uint64_t {tv};" for tv in model.trace_values)
+            out.append(f"struct {model.trace_struct} {{ {fields} }};")
+        out += ["", "struct State {"]
+        for tvar in variant.getAllTimingVariables():
+            if tvar.hasMultiElements():
+                out.append(f"  TimingBuffer<{tvar.getNumElements()}> {tvar.name};")
+            else:
+                out.append(f"  uint64_t {tvar.name} = 0;")
+        for model in self.models.values():
+            out.append(f"  {model.cpp_class} {model.name};")
+        out.append("")
+
+        def current(tvar):
+            return f"{tvar.name}.v[0]" if tvar.hasMultiElements() else tvar.name
+
+        reads = [current(t) for t in variant.getAllTimingVariables()]
+        out.append("  // Completion time of the last stage that finished")
+        out.append(f"  [[nodiscard]] auto cycles() const -> uint64_t {{ return std::max<uint64_t>({{{', '.join(reads)}}}); }}")
+        out.append("")
+        out.append("  // Timing trace: the primary stages after each instruction and its PC")
+        out.append("  // (decimal, so that every field parses as an integer) (CSV)")
+        out.append(f'  static constexpr char const *trace_header = "{",".join([t.name for t in traced] + ["PC"])}";')
+        out.append("  auto trace_row(std::FILE *file, uint64_t pc) const -> void {")
+        out.append(f'    std::println(file, "{",".join("{}" for _ in range(len(traced) + 1))}", {", ".join([current(t) for t in traced] + ["pc"])});')
+        out.append("  }")
+        out.append("#ifdef MACHV_PERF_TRACE")
+        out.append("  // Binary timing trace (perf/trace_format.hpp): the same stages")
+        out.append(f"  static constexpr size_t trace_count = {len(traced)};")
+        out.append(f'  static constexpr std::array<char const *, trace_count> trace_names{{{", ".join(f'"{t.name}"' for t in traced)}}};')
+        out.append("  [[nodiscard]] auto trace_values() const -> std::array<uint64_t, trace_count> {")
+        out.append(f"    return {{{', '.join(current(t) for t in traced)}}};")
+        out.append("  }")
+        out.append("#endif")
+        return out
 
     def wrappers(self, functions):
         """(signature, body) of every function translated code calls."""
